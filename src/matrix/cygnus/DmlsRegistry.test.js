@@ -241,6 +241,54 @@ export function tests() {
             assert.deepEqual(buildRegistryJson(input), {reason: "bad_revocations"});
         },
 
+        "resolves revoked device IDs through ancestry certificates": assert => {
+            const result = buildRegistryJson({
+                ...household(),
+                revokedDevices: [{principal: P1, deviceId: "D1"}],
+            });
+            assert.deepEqual(JSON.parse(result.registryJson).revoked, [DEVICE1]);
+            const unknown = buildRegistryJson({
+                ...household(),
+                revokedDevices: [{principal: P1, deviceId: "other"}],
+            });
+            assert.deepEqual(JSON.parse(unknown.registryJson).revoked, []);
+        },
+
+        "verifies event hashes, signatures and user link chains when crypto is supplied": assert => {
+            const input = household();
+            const links = {l1: MASTER1, l2: MASTER2};
+            const byPrincipal = {[P1]: "l1", [P2]: "l2"};
+            for (const event of input.events) {
+                if (event.type === "m.room.user_epoch") {
+                    event.content.links = [byPrincipal[event.state_key]];
+                }
+                if (event.type === "m.dmls.commit" || event.type === "m.room.device_root") {
+                    event.device_certificate = event.sender === P1
+                        ? certificate("D1", DEVICE1, SELF1)
+                        : certificate("D2", DEVICE2, SELF2);
+                }
+            }
+            const crypto = {
+                verifyEventId: (event, id) => ({ok: event.event_id === id}),
+                verifyDeviceSignature: () => ({ok: true}),
+                parseLink: link => ({master_key: links[link], height: "7"}),
+                verifyChain: candidate => ({
+                    ok: true,
+                    principal: candidate[0] === "l1" ? P1 : P2,
+                }),
+            };
+            assert.equal(typeof buildRegistryJson({...input, crypto}).registryJson, "string");
+
+            const badId = {...crypto, verifyEventId: () => ({ok: false})};
+            assert.deepEqual(buildRegistryJson({...input, crypto: badId}), {reason: "bad_event_id"});
+            const badChain = {
+                ...crypto,
+                verifyChain: () => ({ok: false}),
+            };
+            assert.deepEqual(buildRegistryJson({...input, crypto: badChain}),
+                {reason: "bad_user_chain"});
+        },
+
         "validates revocations and deduplicates them": assert => {
             const key = b64u(fill(0x81));
             const input = {...household(), revoked: [key, key]};
@@ -294,6 +342,24 @@ export function tests() {
             assert.equal(await registry.getRegistryJson("!room", commit), undefined);
             commit.content.plan.removes.push("member");
             assert.equal(typeof await registry.getRegistryJson("!room", commit), "string");
+        },
+
+        "derives a join registry from an explicit branch event": async assert => {
+            const {events} = household();
+            let scope = null;
+            const hsApi = {cygnusTipBundle: () => ({response: async () => ({events})})};
+            const registry = new DmlsRegistry({
+                hsApi,
+                getRevokedDeviceKeys: async (_roomId, requested) => {
+                    scope = requested;
+                    return [];
+                },
+            });
+            const result = await registry.getRegistryJsonForBranches("!room", ["$branch1"]);
+            assert.equal(typeof result, "string");
+            assert.deepEqual(scope, ["$branch1"]);
+            assert.deepEqual(await registry.getRegistryJsonForBranches("!room", []),
+                {deferred: "missing_requested"});
         },
 
         "defers rather than assert revocations without a real source": async assert => {

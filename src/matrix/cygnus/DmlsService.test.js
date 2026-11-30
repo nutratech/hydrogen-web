@@ -52,7 +52,9 @@ async function loadWasm() {
         new URL("./wasm/cygnus_wasm_bg.wasm", import.meta.url)));
 }
 
-async function makeService(storage, who, capture) {
+const EMPTY_REGISTRY = '{"certificates":[],"masterKeys":[],"revoked":[],"roots":[]}';
+
+async function makeService(storage, who, capture, extra = {}) {
     return new DmlsService({
         storage,
         getIdentity: () => who,
@@ -60,6 +62,7 @@ async function makeService(storage, who, capture) {
         getRandomValues: bytes => webcrypto.getRandomValues(bytes),
         sendEvent: capture.sendEvent,
         sendToDevice: capture.sendToDevice,
+        ...extra,
     });
 }
 
@@ -107,7 +110,9 @@ export function tests() {
             const storage = await createMockStorage();
             const sends = captureSends();
             const alice = identity(ALICE, "A1", ALICE_SEED);
-            const service = await makeService(storage, alice, sends);
+            const service = await makeService(storage, alice, sends, {
+                getRegistryJson: async () => EMPTY_REGISTRY,
+            });
 
             const created = await service.createGroup(ROUTE_ROOM);
             const groupId = created.groupId;
@@ -227,6 +232,59 @@ export function tests() {
                 content: {group_id: "not-used", plan: {removes: ["member"]}},
             });
             assert.deepEqual(result, {status: "deferred", reason: "registry_unavailable"});
+        },
+
+        "defers a welcome join until its branch registry is available": async assert => {
+            await loadWasm();
+            const storage = await createMockStorage();
+            let registryResult = {deferred: "revocations_unavailable"};
+            let registryCalls = 0;
+            const service = await makeService(
+                storage, identity(ALICE, "A1", ALICE_SEED), captureSends(), {
+                    getJoinRegistryJson: async () => {
+                        registryCalls++;
+                        return registryResult;
+                    },
+                });
+            const pkg = await service.keyPackage(KEY_ROOM);
+            const result = await service.handleToDevice({
+                type: DMLS_EVENT_TYPES.welcome,
+                content: {
+                    group_id: UNKNOWN_GROUP,
+                    key_package_id: pkg.keyPackageId,
+                    commit_event_id: "$commit",
+                },
+            });
+            assert.deepEqual(result, {
+                status: "deferred", reason: "registry_unavailable", detail: "revocations_unavailable",
+            });
+            // The Welcome may only arrive once; keep the secret and Welcome for a retry.
+            let txn = await storage.readTxn([storage.storeNames.dmlsKeyPackages]);
+            assert(txn.dmlsKeyPackages.get(pkg.keyPackageId));
+            assert.equal((await txn.dmlsKeyPackages.get(pkg.keyPackageId)).pendingWelcome.length > 0, true);
+
+            registryResult = {deferred: "tip_bundle_unavailable"};
+            await service.retryPendingWelcomes(KEY_ROOM);
+            assert.equal(registryCalls, 2);
+            txn = await storage.readTxn([storage.storeNames.dmlsKeyPackages]);
+            assert.equal((await txn.dmlsKeyPackages.get(pkg.keyPackageId)).pendingWelcome.includes("$commit"), true);
+        },
+
+        "defers an external join until its target registry is available": async assert => {
+            await loadWasm();
+            const storage = await createMockStorage();
+            const service = await makeService(
+                storage, identity(ALICE, "A1", ALICE_SEED), captureSends(), {
+                    getJoinRegistryJson: async (_roomId, requested) => {
+                        assert.deepEqual(requested, ["$target"]);
+                        return {deferred: "tip_bundle_unavailable"};
+                    },
+                });
+            const result = await service.sendExternalCommit(
+                ROUTE_ROOM, '{"event_id":"$target"}', "{}");
+            assert.deepEqual(result, {
+                status: "deferred", reason: "registry_unavailable", detail: "tip_bundle_unavailable",
+            });
         },
 
         "stores key-package secrets encrypted and writes them before publishing": async assert => {

@@ -28,6 +28,8 @@ export interface DmlsKeyPackageRecord {
     roomId: string;
     secret: DmlsCiphertext;
     expiresTs?: number;
+    /** A Welcome that arrived before its join registry was available. */
+    pendingWelcome?: string;
 }
 
 export class DmlsGroupStore {

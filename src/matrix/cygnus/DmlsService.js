@@ -5,7 +5,6 @@ Please see LICENSE files in the repository root for full details.
 
 import * as wasm from "./wasm/cygnus_wasm.js";
 import {makeTxnId} from "../common.js";
-import {needsRegistry} from "./DmlsRegistry.js";
 
 /** The create-content member that selects DMLS for a Cygnus room. */
 export const DMLS_CREATE_KEY = "tk.nutra.cygnus.dmls";
@@ -146,11 +145,12 @@ export class DmlsService {
      * @param {(roomId: string, type: string, content: object, txnId: string, log?: object) => Promise<string>} options.sendEvent
      * @param {(type: string, payload: object, txnId: string, log?: object) => Promise<void>} [options.sendToDevice]
      * @param {(roomId: string, event: object) => Promise<string|{deferred: string}|undefined>} [options.getRegistryJson]
+     * @param {(roomId: string, branchEventIds: string[]) => Promise<string|{deferred: string}>} [options.getJoinRegistryJson]
      * @param {() => number} [options.now]
      */
     constructor({
         storage, getIdentity, subtleCrypto, getRandomValues, sendEvent, sendToDevice,
-        getRegistryJson, now = () => Date.now(),
+        getRegistryJson, getJoinRegistryJson, now = () => Date.now(),
     }) {
         this._storage = storage;
         this._getIdentity = getIdentity;
@@ -159,6 +159,7 @@ export class DmlsService {
         this._sendEvent = sendEvent;
         this._sendToDevice = sendToDevice;
         this._getRegistryJson = getRegistryJson;
+        this._getJoinRegistryJson = getJoinRegistryJson;
         this._now = now;
         this._keys = new Map();
         this._loadedSeq = new Map();
@@ -464,6 +465,23 @@ export class DmlsService {
         await txn.complete();
     }
 
+    /** Keep a Welcome until its registry is available; a Welcome is not resent. */
+    async _setPendingWelcome(keyPackageId, welcomeContentJson) {
+        const txn = await this._storage.readWriteTxn([this._storage.storeNames.dmlsKeyPackages]);
+        const record = await txn.dmlsKeyPackages.get(keyPackageId);
+        if (!record) {
+            txn.abort();
+            return;
+        }
+        if (welcomeContentJson === undefined) {
+            delete record.pendingWelcome;
+        } else {
+            record.pendingWelcome = welcomeContentJson;
+        }
+        txn.dmlsKeyPackages.set(record);
+        await txn.complete();
+    }
+
     /**
      * Join from a verified `m.dmls.welcome` content. The group id comes from
      * the content, so a reboot replacement group joins like any other.
@@ -478,14 +496,49 @@ export class DmlsService {
         if (!stored) {
             return {status: "wrong_key_package"};
         }
+        if (typeof content.commit_event_id !== "string" || !content.commit_event_id.startsWith("$")) {
+            throw new DmlsError("bad_argument", "welcome content");
+        }
+        const registry = await this._joinRegistry(stored.roomId, [content.commit_event_id]);
+        if (!registry.registryJson) {
+            if (registry.result?.status === "deferred") {
+                await this._setPendingWelcome(content.key_package_id, welcomeContentJson);
+            }
+            return registry.result;
+        }
         const secret = await this._open("key-package", stored.secret);
         const result = await this._withLock(content.group_id, () => this._mutateLocked(
             content.group_id, stored.roomId,
-            () => wasm.dmlsJoinWelcome(this._identityJson(), this._seed(), welcomeContentJson, secret)));
+            () => wasm.dmlsJoinWelcome(
+                this._identityJson(), this._seed(), welcomeContentJson, registry.registryJson, secret)));
         if (result.status === "applied") {
             await this.deleteKeyPackageSecret(content.key_package_id);
+        } else if (result.status === "rejected") {
+            // A tip bundle need not include every member's join/auth chain, so
+            // a missing certificate may be an incomplete registry rather than a
+            // permanently bad Welcome. Keep it for a later sync.
+            if (result.reason === "uncertified:leaf") {
+                await this._setPendingWelcome(content.key_package_id, welcomeContentJson);
+                return {status: "deferred", reason: "registry_incomplete"};
+            }
+            await this._setPendingWelcome(content.key_package_id, undefined);
         }
         return result;
+    }
+
+    /**
+     * Retry Welcomes that arrived while their registry was unavailable.
+     * Called before room events are applied, so a later sync can complete a
+     * join that was deferred without losing the single Welcome delivery.
+     */
+    async retryPendingWelcomes(roomId) {
+        const txn = await this._storage.readTxn([this._storage.storeNames.dmlsKeyPackages]);
+        const records = await txn.dmlsKeyPackages.getForRoom(roomId);
+        for (const record of records) {
+            if (typeof record.pendingWelcome === "string") {
+                await this.joinWelcome(record.pendingWelcome);
+            }
+        }
     }
 
     // ---------- sending ----------
@@ -555,8 +608,17 @@ export class DmlsService {
      * `sourceContentJson`. Persists the new state before publishing.
      */
     async sendExternalCommit(roomId, targetJson, sourceContentJson, log) {
+        const target = contentOf(targetJson);
+        if (typeof target.event_id !== "string" || !target.event_id.startsWith("$")) {
+            throw new DmlsError("bad_argument", "target");
+        }
+        const registry = await this._joinRegistry(roomId, [target.event_id]);
+        if (!registry.registryJson) {
+            return registry.result;
+        }
         const out = parseWasm(wasm.dmlsExternalCommit(
-            this._identityJson(), this._seed(), roomId, targetJson, sourceContentJson), "external_commit");
+            this._identityJson(), this._seed(), roomId, targetJson, sourceContentJson,
+            registry.registryJson), "external_commit");
         const plaintext = wasm.dmlsExportGroup(out.groupId);
         await this._withLock(out.groupId, () => this._writeCas(
             out.groupId, roomId, undefined, plaintext, readBlobSeq(plaintext)));
@@ -606,14 +668,13 @@ export class DmlsService {
         const content = contentOf(contentJson);
         switch (event.type) {
             case DMLS_EVENT_TYPES.commit:
-            case DMLS_EVENT_TYPES.externalCommit: {
-                const ctxJson = JSON.stringify(await this._contextForEvent(roomId, event));
-                if (needsRegistry(event)) {
-                    return this._applyWithRegistry(roomId, event, ctxJson, content);
-                }
-                return this.applyCommit(roomId, event.type, ctxJson, content, undefined);
-            }
+            case DMLS_EVENT_TYPES.externalCommit:
             case DMLS_EVENT_TYPES.merge: {
+                // Every received commit is checked against the device-root
+                // registry: a fresh Add or external join always needs it, and
+                // the wasm cannot tell a replay from a new commit before
+                // loading the base state. Applying without a registry would
+                // let the wasm permanently reject a valid Add.
                 const ctxJson = JSON.stringify(await this._contextForEvent(roomId, event));
                 return this._applyWithRegistry(roomId, event, ctxJson, content);
             }
@@ -624,6 +685,37 @@ export class DmlsService {
             default:
                 return {status: "ignored", reason: event.type};
         }
+    }
+
+    /**
+     * Fetch the registry for a join's branch event. A join installs a tree, so
+     * it needs the same hash-chain-validated roots, certificates and explicit
+     * revocation list as a merge; without them it defers untouched.
+     */
+    async _joinRegistry(roomId, branchEventIds) {
+        let registryJson;
+        try {
+            registryJson = await this._getJoinRegistryJson?.(roomId, branchEventIds);
+        } catch (_) {
+            return {
+                result: {
+                    status: "deferred", reason: "registry_unavailable",
+                    detail: "registry_error",
+                },
+            };
+        }
+        if (!registryJson) {
+            return {result: {status: "deferred", reason: "registry_unavailable"}};
+        }
+        if (typeof registryJson === "object") {
+            return {
+                result: {
+                    status: "deferred", reason: "registry_unavailable",
+                    detail: registryJson.deferred,
+                },
+            };
+        }
+        return {registryJson};
     }
 
     /** Apply with a fresh registry, or defer without touching state. */
@@ -690,11 +782,13 @@ export class DmlsService {
      */
     enqueueRoomEvents(roomId, events, log) {
         const protocolEvents = events.filter(event => PROTOCOL_EVENT_TYPES.has(event?.type));
-        if (!protocolEvents.length) {
-            return Promise.resolve([]);
-        }
         const previous = this._queues.get(roomId) || Promise.resolve();
         const run = previous.then(async () => {
+            try {
+                await this.retryPendingWelcomes(roomId);
+            } catch (err) {
+                log?.catch?.(err);
+            }
             const results = [];
             for (const event of protocolEvents) {
                 try {

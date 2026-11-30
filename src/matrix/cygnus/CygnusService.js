@@ -93,7 +93,10 @@ async function decryptMoveBundle(encrypted, passphrase, subtle) {
  * never fetch the wasm module.
  */
 export class CygnusService {
-    constructor({storage, hsApi, secretFetcher, userId, deviceId, olm, getRandomValues, subtleCrypto, wasmSource, custodians}) {
+    constructor({
+        storage, hsApi, secretFetcher, userId, deviceId, olm, getRandomValues, subtleCrypto,
+        wasmSource, custodians, getRevokedDeviceKeys,
+    }) {
         this._custodians = custodians;
         this._storage = storage;
         this._hsApi = hsApi;
@@ -109,15 +112,25 @@ export class CygnusService {
         /** @type {ObservableValue<CygnusIdentity | undefined>} */
         this.identity = new ObservableValue(undefined);
         // DMLS stays lazy: it touches wasm and IndexedDB only for a room whose
-        // create content selects it, and refuses an unknown version. Merge
-        // registries are derived per received merge from a fresh tip bundle.
+        // create content selects it, and refuses an unknown version. Registries
+        // are derived per call from a fresh tip bundle.
         //
-        // No `getRevokedDeviceKeys` is supplied yet, so every registry request
-        // defers with `revocations_unavailable` and received merges stay
-        // deferred. That is deliberate: the registry cannot say "nothing is
-        // revoked" on behalf of a source that does not exist. Do not replace
-        // the absent provider with an empty list.
-        this._dmlsRegistry = new DmlsRegistry({hsApi: this._hsApi});
+        // A registry also states which device keys are revoked. Without a
+        // trusted `getRevokedDeviceKeys` source, every request defers with
+        // `revocations_unavailable`; do not replace the absent provider with
+        // an empty list, which would assert "nothing is revoked".
+        this._dmlsRegistry = new DmlsRegistry({
+            hsApi: this._hsApi,
+            getRevokedDeviceKeys,
+            crypto: this._crypto,
+            getRevokedDevices: () => {
+                const identity = this.identity.get();
+                return identity ? identity.revokedDeviceIds.map(deviceId => ({
+                    principal: identity.principal,
+                    deviceId,
+                })) : [];
+            },
+        });
         this._dmls = new DmlsService({
             storage,
             getIdentity: () => this.identity.get(),
@@ -128,6 +141,8 @@ export class CygnusService {
                 await this._hsApi.sendToDevice(type, payload, txnId, {log}).response();
             },
             getRegistryJson: (roomId, event) => this._dmlsRegistry.getRegistryJson(roomId, event),
+            getJoinRegistryJson: (roomId, branchEventIds) =>
+                this._dmlsRegistry.getRegistryJsonForBranches(roomId, branchEventIds),
         });
         this._loading = undefined;
         this._identityLock = Promise.resolve();

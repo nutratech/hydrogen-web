@@ -72,6 +72,80 @@ function isUint(value) {
     return Number.isSafeInteger(value) && value >= 0;
 }
 
+function parseLink(crypto, link) {
+    try {
+        return crypto.parseLink(link);
+    } catch (_) {
+        return undefined;
+    }
+}
+
+/** Why `event` cannot join the hash chain, or undefined when it can. */
+function verifyEvent(crypto, event) {
+    const id = event?.event_id;
+    if (typeof id !== "string" || !crypto.verifyEventId(event, id).ok) {
+        return "bad_event_id";
+    }
+    // Epochs carry only server signatures; their link chains authenticate them.
+    if (event.type === USER_EPOCH_TYPE || event.type === "m.room.server_epoch") {
+        return undefined;
+    }
+    if (!isPrincipal(event.sender)) {
+        return "bad_sender";
+    }
+    const certificate = event.device_certificate;
+    if (!isObject(certificate) || !crypto.verifyDeviceSignature(
+        event, event.sender, certificate.device_id, certificate.device_key).ok) {
+        return "bad_signature";
+    }
+    return undefined;
+}
+
+/**
+ * Reassemble and verify one principal's active epoch links. Epoch events carry
+ * slices: an introduction has genesis, an advancement extends the tip cited in
+ * `auth_events`, so the full chain is the union across the ancestry.
+ */
+function verifyUserEpochs(crypto, principal, epochEvents) {
+    const byHeight = new Map();
+    let latestHeight = -1;
+    for (const event of epochEvents) {
+        const links = event.content?.links;
+        const height = event.content?.height;
+        if (!Array.isArray(links) || links.length === 0 || !isUint(height)) {
+            return {reason: "bad_user_epoch"};
+        }
+        for (const link of links) {
+            if (typeof link !== "string") {
+                return {reason: "bad_user_epoch"};
+            }
+            const parsed = parseLink(crypto, link);
+            if (!parsed || !isUint(Number(parsed.height))) {
+                return {reason: "bad_user_epoch"};
+            }
+            const known = byHeight.get(parsed.height);
+            if (known && known.link !== link) {
+                return {reason: "master_conflict"};
+            }
+            byHeight.set(parsed.height, {link, parsed});
+        }
+        latestHeight = Math.max(latestHeight, height);
+    }
+    const chain = [...byHeight.entries()]
+        .sort(([left], [right]) => Number(left) - Number(right))
+        .map(([, entry]) => entry);
+    const verified = crypto.verifyChain(chain.map(entry => entry.link));
+    if (!verified.ok || verified.principal !== principal) {
+        return {reason: "bad_user_chain"};
+    }
+    const master = chain[0]?.parsed.master_key;
+    if (!isB64u32(master) || chain.some(entry => entry.parsed.master_key !== master) ||
+        epochEvents.some(event => event.content.master_key !== master)) {
+        return {reason: "bad_user_chain"};
+    }
+    return {height: latestHeight, master};
+}
+
 /**
  * The event ids a merge or plan-bearing commit's registry must be scoped to:
  * the branches it resolves.
@@ -99,20 +173,31 @@ export function requestedBranchEventIds(content) {
  * a bundle of events the caller has already verified.
  *
  * The registry is a trust boundary: the bundle must contain the requested
- * branch events and, transitively, every event their `auth_events` cite. The
- * builder never falls back to current room state, never guesses at a missing
- * root or certificate, and never mutates the bundle. Any gap returns
- * `{reason}`, which keeps `dmlsMerge` deferred and changes nothing.
+ * branch events and, transitively, every event their `auth_events` cite. With
+ * `crypto`, every event must hash to its ID, non-epoch events must carry a
+ * valid device signature, and active user epochs must reconstruct one verified
+ * genesis-first link chain whose master key matches their `master_key` field.
+ * The builder never falls back to current room state, never guesses at a
+ * missing root or certificate, and never mutates the bundle. Any gap returns
+ * `{reason}`, which keeps the apply or join deferred and changes nothing.
  *
  * @param {object} input
- * @param {object[]} input.events full, already-verified events
+ * @param {object[]} input.events full events
  * @param {string[]} input.requested event ids of the branches being merged
  * @param {string[]} input.revoked 32-byte unpadded base64url device keys the
  *     caller's source confirms are revoked; `[]` means it confirms none is.
  *     This is required so silence can never be read as "nothing revoked".
+ * @param {{principal: string, deviceId: string}[]} [input.revokedDevices]
+ *     device IDs to revoke, resolved to keys through the ancestry's certificates
+ * @param {object} [input.crypto] loaded `CygnusVerifier`-compatible checker.
+ *     When supplied, every event's ID, every non-epoch device signature, and
+ *     every user-epoch link chain is verified. Server/custodian signatures and
+ *     `master_signature` are not checked here.
  * @returns {{registryJson: string}|{reason: string}}
  */
-export function buildRegistryJson({events, requested, revoked}) {
+export function buildRegistryJson({
+    events, requested, revoked, revokedDevices = [], crypto,
+}) {
     if (!Array.isArray(events)) {
         return defer("bundle_events");
     }
@@ -164,27 +249,54 @@ export function buildRegistryJson({events, requested, revoked}) {
         }
     }
     const inAuthAncestry = [...ancestry.values()].filter(event => !requested.includes(event.event_id));
+    if (crypto) {
+        // The registry is only as trustworthy as the event IDs and signatures
+        // it was derived from: auth_events and previous_root are hashes, so a
+        // mutated event must never contribute identity state.
+        for (const event of ancestry.values()) {
+            const failure = verifyEvent(crypto, event);
+            if (failure) {
+                return defer(failure);
+            }
+        }
+    }
 
     // `m.room.user_epoch`: one master key per principal, at the highest height.
-    const masterByPrincipal = new Map();
+    const epochsByPrincipal = new Map();
     for (const event of inAuthAncestry) {
-        if (event.type !== USER_EPOCH_TYPE) {
+        if (event.type !== USER_EPOCH_TYPE || event.content?.status !== "active") {
             continue;
         }
         if (!isPrincipal(event.state_key) || event.sender !== event.state_key) {
             return defer("bad_user_epoch");
         }
-        const masterKey = event.content?.master_key;
-        const height = event.content?.height;
-        if (!isB64u32(masterKey) || !isUint(height)) {
-            return defer("bad_master_key");
+        const events = epochsByPrincipal.get(event.state_key) ?? [];
+        events.push(event);
+        epochsByPrincipal.set(event.state_key, events);
+    }
+    const masterByPrincipal = new Map();
+    for (const [principal, epochEvents] of epochsByPrincipal) {
+        if (crypto) {
+            const checked = verifyUserEpochs(crypto, principal, epochEvents);
+            if (checked.reason) {
+                return defer(checked.reason);
+            }
+            masterByPrincipal.set(principal, {height: checked.height, key: checked.master});
+            continue;
         }
-        const previous = masterByPrincipal.get(event.state_key);
-        if (previous && previous.height === height && previous.key !== masterKey) {
-            return defer("master_conflict");
-        }
-        if (!previous || height > previous.height) {
-            masterByPrincipal.set(event.state_key, {height, key: masterKey});
+        for (const event of epochEvents) {
+            const masterKey = event.content?.master_key;
+            const height = event.content?.height;
+            if (!isB64u32(masterKey) || !isUint(height)) {
+                return defer("bad_master_key");
+            }
+            const previous = masterByPrincipal.get(principal);
+            if (previous && previous.height === height && previous.key !== masterKey) {
+                return defer("master_conflict");
+            }
+            if (!previous || height > previous.height) {
+                masterByPrincipal.set(principal, {height, key: masterKey});
+            }
         }
     }
 
@@ -310,7 +422,11 @@ export function buildRegistryJson({events, requested, revoked}) {
     }
 
     const revokedKeys = [];
-    for (const key of revoked) {
+    const byDevice = certificates
+        .filter(entry => revokedDevices.some(device => device.principal === entry.principal &&
+            device.deviceId === entry.certificate.device_id))
+        .map(entry => entry.certificate.device_key);
+    for (const key of [...revoked, ...byDevice]) {
         if (!isB64u32(key)) {
             return defer("bad_revocation");
         }
@@ -375,10 +491,17 @@ export class DmlsRegistry {
      *     Returns every revoked device key relevant to the requested branch
      *     events. Returning `[]` asserts that none is revoked; the source must
      *     cover every principal in scope, not just the local user's devices.
+     * @param {() => {principal: string, deviceId: string}[]} [options.getRevokedDevices]
+     *     devices this client knows are revoked, resolved through certificates
+     *     in the registry's auth ancestry
+     * @param {object} [options.crypto] loaded wasm verifier used to check event
+     *     IDs, device signatures and user-epoch link chains
      */
-    constructor({hsApi, getRevokedDeviceKeys} = {}) {
+    constructor({hsApi, getRevokedDeviceKeys, getRevokedDevices, crypto} = {}) {
         this._hsApi = hsApi;
         this._getRevokedDeviceKeys = getRevokedDeviceKeys;
+        this._getRevokedDevices = getRevokedDevices;
+        this._crypto = crypto;
     }
 
     /**
@@ -392,6 +515,24 @@ export class DmlsRegistry {
         }
         const requested = requestedBranchEventIds(event.content);
         if (requested.length === 0) {
+            return {deferred: "missing_requested"};
+        }
+        return this.getRegistryJsonForBranches(roomId, requested);
+    }
+
+    /**
+     * Derive the registry for an explicit set of branch event ids. Joins use
+     * this with the Commit that creates the state (the Welcome's
+     * `commit_event_id`, or an external commit's `target.event_id`).
+     * @param {string} roomId
+     * @param {string[]} requested branch event ids
+     * @returns {Promise<string|{deferred: string}>}
+     */
+    async getRegistryJsonForBranches(roomId, requested) {
+        if (!Array.isArray(requested) || requested.length === 0) {
+            return {deferred: "missing_requested"};
+        }
+        if (requested.some(id => typeof id !== "string" || !id.startsWith("$"))) {
             return {deferred: "missing_requested"};
         }
         // Fail closed before any work: a registry must never claim that
@@ -421,7 +562,11 @@ export class DmlsRegistry {
         if (!Array.isArray(revoked)) {
             return {deferred: "revocations_unavailable"};
         }
-        const result = buildRegistryJson({events, requested, revoked});
+        const result = buildRegistryJson({
+            events, requested, revoked,
+            revokedDevices: this._getRevokedDevices?.() ?? [],
+            crypto: this._crypto,
+        });
         return result.registryJson ?? {deferred: result.reason};
     }
 }
