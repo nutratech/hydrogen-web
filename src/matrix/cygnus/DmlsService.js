@@ -728,7 +728,8 @@ export class DmlsService {
 
     /** Apply with a fresh registry, or defer without touching state. */
     async _applyWithRegistry(roomId, event, ctxJson, content) {
-        const registryJson = await this._getRegistryJson?.(roomId, event);
+        const principals = await this._principalsFor(content);
+        const registryJson = await this._getRegistryJson?.(roomId, event, principals);
         if (!registryJson) {
             return {status: "deferred", reason: "registry_unavailable"};
         }
@@ -740,6 +741,42 @@ export class DmlsService {
             };
         }
         return this.applyCommit(roomId, event.type, ctxJson, content, registryJson);
+    }
+
+    /**
+     * Principals the registry must cover for `content`: the resulting MLS tree
+     * in its `group_info`, plus anyone the plan or an external join names.
+     * Returns `undefined` when no such tree is available (a Welcome join), so
+     * the caller keeps the whole bundle.
+     */
+    _principalsFor(content) {
+        const principals = new Set();
+        const add = member => {
+            const principal = typeof member === "string" ? member.split(":")[0] : undefined;
+            if (principal) {
+                principals.add(principal);
+            }
+        };
+        for (const member of content?.plan?.adds ?? []) {
+            add(member);
+        }
+        for (const member of content?.plan?.required_self_updates ?? []) {
+            add(member);
+        }
+        if (typeof content?.joiner?.principal === "string") {
+            principals.add(content.joiner.principal);
+        }
+        try {
+            const out = parseWasm(
+                wasm.dmlsCommitMembers(JSON.stringify(content)), "commit_members");
+            for (const member of out.members ?? []) {
+                add(member);
+            }
+        } catch (_) {
+            // A content without a group_info (a Welcome) keeps the caller's
+            // whole-bundle default.
+        }
+        return principals.size > 0 ? principals : undefined;
     }
 
     /**

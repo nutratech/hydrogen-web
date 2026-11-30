@@ -112,12 +112,14 @@ async function setup(assert) {
         // never see a later room tip; `fullBundle` still only widens what is
         // visible up to that point.
         const identityTypes = new Set(["m.room.user_epoch", "m.room.device_root", "m.room.member"]);
-        let bundleLimit = events.length - 1;
+        let bundleLimit = -1;
         const limitTo = ids => {
             const indexes = ids
                 .map(id => events.findIndex(event => event.event_id === id))
                 .filter(index => index >= 0);
-            bundleLimit = Math.max(...indexes, bundleLimit);
+            if (indexes.length > 0) {
+                bundleLimit = Math.max(...indexes);
+            }
         };
         const visibleEvents = () => events.slice(0, bundleLimit + 1);
         const hsApi = {cygnusTipBundle: () => ({response: async () => {
@@ -143,11 +145,11 @@ async function setup(assert) {
                 auth_events: own.map(e => e.event_id),
             }, signer).event_id,
             sendToDevice: async (type, payload) => toDevice.push({type, payload}),
-            getRegistryJson: (roomId, event) => {
+            getRegistryJson: (roomId, event, principals) => {
                 const ids = event.type === "m.dmls.merge"
                     ? requestedBranchEventIds(event.content) : [event.event_id];
                 limitTo(ids);
-                return registry.getRegistryJson(roomId, event);
+                return registry.getRegistryJson(roomId, event, principals);
             },
             getJoinRegistryJson: (roomId, ids) => {
                 limitTo(ids);

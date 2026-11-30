@@ -80,6 +80,18 @@ export function dmlsCheckReboot(group_id_json: string, content_json: string, ctx
 export function dmlsCommit(group_id_json: string, device_seed_b64: string, ops_json: string, base_json?: string | null): string;
 
 /**
+ * List the `principal:device_id` members of the resulting tree in a Commit's
+ * `group_info`, without touching any held group.
+ *
+ * Returns `{status:"ok", members}`. A registry builder uses this to scope
+ * identity state to the tree a Commit produces.
+ *
+ * # Errors
+ * Throws for malformed content or `group_info`, or an MLS failure.
+ */
+export function dmlsCommitMembers(content_json: string): string;
+
+/**
  * Create the epoch-0 group for `roomId` and install it locally.
  *
  * Returns `{groupId, commitId, epoch, members, stateB64}`. Nothing is
@@ -403,6 +415,7 @@ export interface InitOutput {
     readonly dmlsApplyCommit: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
     readonly dmlsCheckReboot: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly dmlsCommit: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+    readonly dmlsCommitMembers: (a: number, b: number) => [number, number, number, number];
     readonly dmlsCreateGroup: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly dmlsDecrypt: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly dmlsEncrypt: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];

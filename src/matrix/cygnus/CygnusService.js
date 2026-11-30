@@ -140,7 +140,8 @@ export class CygnusService {
             sendToDevice: async (type, payload, txnId, log) => {
                 await this._hsApi.sendToDevice(type, payload, txnId, {log}).response();
             },
-            getRegistryJson: (roomId, event) => this._dmlsRegistry.getRegistryJson(roomId, event),
+            getRegistryJson: (roomId, event, principals) =>
+                this._dmlsRegistry.getRegistryJson(roomId, event, principals),
             getJoinRegistryJson: (roomId, branchEventIds) =>
                 this._dmlsRegistry.getRegistryJsonForBranches(roomId, branchEventIds),
         });

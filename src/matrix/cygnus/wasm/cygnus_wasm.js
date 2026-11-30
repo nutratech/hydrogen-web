@@ -260,6 +260,39 @@ export function dmlsCommit(group_id_json, device_seed_b64, ops_json, base_json) 
 }
 
 /**
+ * List the `principal:device_id` members of the resulting tree in a Commit's
+ * `group_info`, without touching any held group.
+ *
+ * Returns `{status:"ok", members}`. A registry builder uses this to scope
+ * identity state to the tree a Commit produces.
+ *
+ * # Errors
+ * Throws for malformed content or `group_info`, or an MLS failure.
+ * @param {string} content_json
+ * @returns {string}
+ */
+export function dmlsCommitMembers(content_json) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(content_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.dmlsCommitMembers(ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
  * Create the epoch-0 group for `roomId` and install it locally.
  *
  * Returns `{groupId, commitId, epoch, members, stateB64}`. Nothing is

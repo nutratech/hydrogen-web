@@ -385,23 +385,32 @@ export function tests() {
             assert.deepEqual(buildRegistryJson(input), {reason: "bad_user_epoch"});
         },
 
-        "accepts a relayed device root once its master signature verifies": assert => {
+        "rejects a relayed device root even when its master signature verifies": assert => {
             const input = verifiedHousehold();
             const relayed = input.events.find(event => event.event_id === "$root2");
             relayed.sender = P1;
             relayed.device_certificate = certificate("D1", DEVICE1, SELF1);
-            const result = buildRegistryJson(input);
-            assert.equal(typeof result.registryJson, "string", result.reason);
+            assert.deepEqual(buildRegistryJson(input), {reason: "bad_device_root"});
             delete input.crypto;
             assert.deepEqual(buildRegistryJson(input), {reason: "bad_device_root"});
         },
 
         "defers when a root is above the verified user epoch height": assert => {
             const input = verifiedHousehold();
-            // The unverified content height must not raise the link tip height.
-            input.events.find(event => event.event_id === "$epoch2").content.height = 8;
             input.events.find(event => event.event_id === "$root2").content.user_epoch_height = 8;
             assert.deepEqual(buildRegistryJson(input), {reason: "missing_master_key"});
+        },
+
+        "defers when a restated user epoch height disagrees with its links": assert => {
+            const input = verifiedHousehold();
+            input.events.find(event => event.event_id === "$epoch2").content.height = 8;
+            assert.deepEqual(buildRegistryJson(input), {reason: "bad_user_epoch"});
+        },
+
+        "defers when a root names a missing previous root": assert => {
+            const input = household();
+            input.events.push(root(P1, SELF1, 7, 2, "$missing", "$root1b", ["$epoch1", "$root1"]));
+            assert.deepEqual(buildRegistryJson(input), {reason: "root_previous"});
         },
 
         "never resolves a burned principal as active": assert => {
@@ -419,9 +428,26 @@ export function tests() {
                 event.auth_events = event.auth_events.filter(id => id !== "$epoch2");
             }
             assert.deepEqual(buildRegistryJson(tip), {reason: "principal_burned"});
-            // A burn for a principal with no identity state is irrelevant.
+            // A burn for a principal outside the requested tree is irrelevant.
             const unrelated = household({extra: [{...burn, state_key: P3, auth_events: []}]});
-            assert.equal(typeof buildRegistryJson(unrelated).registryJson, "string");
+            assert.deepEqual(buildRegistryJson(unrelated), {reason: "principal_burned"});
+            const scoped = buildRegistryJson({...unrelated, principals: new Set([P1, P2])});
+            assert.equal(typeof scoped.registryJson, "string", scoped.reason);
+        },
+
+        "builds for caller-driven removal when a burned principal's devices are revoked": assert => {
+            const burn = {
+                event_id: "$burn2", type: "m.room.user_epoch", state_key: P2, sender: P1,
+                auth_events: ["$epoch2"], content: {status: "burned"},
+            };
+            const result = buildRegistryJson({
+                ...household({extra: [burn]}),
+                revoked: [DEVICE2],
+            });
+            assert.equal(typeof result.registryJson, "string", result.reason);
+            const parsed = JSON.parse(result.registryJson);
+            assert.equal(parsed.revoked.includes(DEVICE2), true);
+            assert.equal(parsed.roots.some(entry => entry.principal === P2), true);
         },
 
         "reads the resolved branch event ids, skipping the genesis reference": assert => {
