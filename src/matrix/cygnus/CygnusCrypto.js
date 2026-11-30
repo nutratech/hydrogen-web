@@ -80,7 +80,8 @@ export class CygnusCrypto extends CygnusVerifier {
 
     /**
      * Sign an `m.room.device_root` tuple with the master key (00FC §5.2.1).
-     * `previousRoot` is null for the first root at an epoch height.
+     * `previousRoot` may be null at generation 1 when there is no earlier root
+     * to re-anchor from, otherwise it is the event ID being replaced.
      */
     signDeviceRootMaster(principal, height, generation, selfSigningKey, previousRoot, masterSeed) {
         return this._call(() => wasm.signDeviceRootMaster(principal, String(height),

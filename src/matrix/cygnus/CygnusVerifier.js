@@ -161,7 +161,8 @@ export class CygnusVerifier {
     /**
      * Verify an `m.room.device_root` master signature (00FC §5.2.1). The tuple
      * is bound to `principal`, the epoch height and generation, the
-     * self-signing key, and `previousRoot` (null for the first root).
+     * self-signing key, and `previousRoot` (null at generation 1 only when
+     * there is no earlier root to re-anchor from).
      */
     verifyDeviceRootMaster(principal, height, generation, selfSigningKey, previousRoot, masterKey, signature) {
         return this._run(() => {

@@ -1053,13 +1053,16 @@ export function rotationCommitment(rotation_seed) {
  * Sign an `m.room.device_root` tuple with the principal's master key and
  * return the unpadded base64url signature.
  *
- * `userEpochHeight` and `generation` are decimal strings, since protocol
- * heights exceed what a JS number represents exactly. `previousRoot` is empty
- * for the first root at an epoch height, otherwise the event ID being replaced.
+ * `userEpochHeight` and `generation` are decimal strings to avoid JS number
+ * coercion; their wire values must still be at most 2^53 - 1 because the
+ * signed tuple uses Matrix Canonical JSON numbers. `previousRoot` may be absent
+ * or null at generation 1 when there is no earlier root to re-anchor from,
+ * otherwise it is the event ID being replaced.
  *
  * # Errors
- * Throws for a non-user principal, a zero generation, a malformed
- * `previousRoot`, or a malformed seed or self-signing key.
+ * Throws for a non-user principal, a zero generation, a missing
+ * `previousRoot` after generation 1, a malformed `previousRoot`, an integer
+ * outside Canonical JSON's range, or a malformed seed or self-signing key.
  * @param {string} principal
  * @param {string} user_epoch_height
  * @param {string} generation
@@ -1291,8 +1294,9 @@ export function verifyCustodianSignature(event_json, custodian, height, public_k
  * Verify an `m.room.device_root` tuple against the master key from the
  * principal's active user epoch.
  *
- * `userEpochHeight` and `generation` are decimal strings. `previousRoot` is
- * empty or `null` for the first root at an epoch height.
+ * `userEpochHeight` and `generation` are decimal strings with values at most
+ * 2^53 - 1. `previousRoot` may be absent or `null` at generation 1, otherwise
+ * it is the event ID being replaced.
  *
  * # Errors
  * Throws when the tuple is malformed or the master signature does not verify.
