@@ -10,10 +10,9 @@ Please see LICENSE files in the repository root for full details.
 // signed. Run it with `scripts/test-node18.sh`'s impunity command, using this
 // file as the entry point. It is not in that script's list because it fails:
 // `DMLS_E2E_WORKAROUNDS` (comma separated) patches over known gaps to show what
-// works past them. With it unset nothing is patched. Both of these are needed
-// for the whole-room case: epoch-fields (the registry wants `height` and
-// `master_key` in epoch content) and member-scope (the registry omits other
-// members' certificates). The spec tip bundle case fails either way.
+// works past them. With it unset nothing is patched. The whole-room case needs
+// member-scope (the registry omits other members' certificates). The spec tip
+// bundle case fails either way.
 
 import * as wasm from "./wasm/cygnus_wasm.js";
 import {DmlsService, DMLS_EVENT_TYPES} from "./DmlsService.js";
@@ -49,7 +48,7 @@ const workarounds = new Set((process.env.DMLS_E2E_WORKAROUNDS || "").split(",").
 
 let wasmBytes;
 
-async function setup() {
+async function setup(assert) {
     const {readFile} = await import("node:fs/promises");
     const crypto = new CygnusCrypto(bytes => webcrypto.getRandomValues(bytes));
     wasmBytes = wasmBytes || await readFile(new URL("./wasm/cygnus_wasm_bg.wasm", import.meta.url));
@@ -74,11 +73,15 @@ async function setup() {
         const certificate = crypto.createDeviceCertificate(
             user.principal, user.masterSeed, user.selfSigningSeed, user.deviceId, user.deviceSeed);
         const signer = {...user, certificate};
-        const content = {status: "active", custodian: SERVER, links: [user.genesis]};
-        if (workarounds.has("epoch-fields")) {
-            content.height = 0;
-            content.master_key = crypto.parseLink(user.genesis).master_key;
-        }
+        // MSC00FC §4.1: besides `links`, the content restates the tip link. At
+        // genesis the tip digest is the principal's root.
+        const link = crypto.parseLink(user.genesis);
+        assert.equal(link.custodian, SERVER, "genesis names the fixture custodian");
+        const content = {
+            status: "active", links: [user.genesis], height: 0,
+            tip: user.principal.slice(1), custodian: link.custodian,
+            display_user_id: link.display_user_id, master_key: link.master_key,
+        };
         const epoch = addEvent({
             type: "m.room.user_epoch", state_key: user.principal, sender: user.principal,
             auth_events: [], content,
@@ -159,7 +162,7 @@ function takeTurn(groupId) {
 }
 
 async function aliceAddsBobAndCommitsAgain(assert, {fullBundle}) {
-    const room = await setup();
+    const room = await setup(assert);
     const alice = await room.client(USERS.alice, {fullBundle});
     const bob = await room.client(USERS.bob, {fullBundle});
 
