@@ -67,8 +67,10 @@ export class CygnusCrypto extends CygnusVerifier {
      * Check a `POST /principal` response (§7) against what was requested.
      * @returns {string} the verified genesis link
      */
-    verifyUserPrincipalResponse(rotationSeed, masterKey, principal, links) {
-        return this._call(() => wasm.verifyUserPrincipalResponse(rotationSeed, masterKey, principal, links));
+    verifyUserPrincipalResponse(rotationSeed, masterKey, expectedCustodian, principal, links) {
+        // the export takes the custodian's raw 32-byte key, not its `~` principal
+        return this._call(() => wasm.verifyUserPrincipalResponse(
+            rotationSeed, masterKey, expectedCustodian.slice(1), principal, links));
     }
 
     /** The `device_certificate` object for `deviceSeed`, certified master → self-signing → device (§5.2.1). */

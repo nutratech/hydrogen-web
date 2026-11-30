@@ -4,6 +4,7 @@ Please see LICENSE files in the repository root for full details.
 */
 
 import {SESSION_E2EE_KEY_PREFIX} from "../e2ee/common";
+import {isPrincipal} from "./constants.js";
 
 /**
  * Session-store key for the identity record. The `e2ee:` prefix makes
@@ -78,13 +79,23 @@ export class CygnusIdentity {
      * @param {string} options.selfSigningSeed cross-signing self-signing seed
      * @param {string} options.deviceId this device's Matrix device ID
      * @param {string} options.displayUserId the account's Matrix user ID
+     * @param {Object<string, string>} [options.custodians] trusted `~` principal
+     *     per server name, from the client's own configuration
      */
-    static async create({storage, hsApi, crypto, secretFetcher, masterSeed, selfSigningSeed, deviceId, displayUserId, log}) {
+    static async create({storage, hsApi, crypto, secretFetcher, masterSeed, selfSigningSeed, deviceId, displayUserId, custodians, log}) {
+        // Never learn the custodian from the response being checked.
+        const serverName = displayUserId.slice(displayUserId.indexOf(":") + 1);
+        const expectedCustodian = custodians && Object.prototype.hasOwnProperty.call(custodians, serverName) ?
+            custodians[serverName] : undefined;
+        if (!isPrincipal(expectedCustodian) || !expectedCustodian.startsWith("~")) {
+            throw new Error(`no trusted Cygnus custodian is configured for ${serverName}`);
+        }
         const masterKey = crypto.publicKey(masterSeed);
         const rotationSeed = crypto.generateSeed();
         const nextCommit = crypto.rotationCommitment(rotationSeed);
         const response = await hsApi.cygnusCreatePrincipal(masterKey, nextCommit, {log}).response();
-        const genesis = crypto.verifyUserPrincipalResponse(rotationSeed, masterKey, response.principal, response.links);
+        const genesis = crypto.verifyUserPrincipalResponse(
+            rotationSeed, masterKey, expectedCustodian, response.principal, response.links);
         const tip = crypto.parseLink(genesis);
         if (tip.display_user_id !== displayUserId) {
             throw new Error(`custodian minted ${tip.display_user_id}, expected ${displayUserId}`);

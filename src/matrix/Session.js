@@ -115,6 +115,7 @@ export class Session {
             olm,
             getRandomValues: bytes => self.crypto.getRandomValues(bytes),
             subtleCrypto: self.crypto.subtle || self.crypto.webkitSubtle,
+            custodians: platform.config?.cygnusCustodians,
         }) : undefined;
         this._secretSharing = null;
         this._secretStorage = null;

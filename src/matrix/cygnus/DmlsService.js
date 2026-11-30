@@ -642,7 +642,12 @@ export class DmlsService {
         return this.applyCommit(roomId, event.type, ctxJson, content, registryJson);
     }
 
-    /** Apply a received `m.dmls.commit`, `m.dmls.merge`, or external Commit. */
+    /**
+     * Apply a received `m.dmls.commit`, `m.dmls.merge`, or external Commit.
+     * `registryJson` is required for a merge and for any Commit carrying a
+     * non-empty plan; wasm also rejects a replay from anyone but the original
+     * committer.
+     */
     async applyCommit(roomId, eventType, ctxJson, content, registryJson) {
         const groupId = content.group_id;
         if (typeof groupId !== "string") {

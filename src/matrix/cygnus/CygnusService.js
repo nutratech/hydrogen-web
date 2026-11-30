@@ -93,7 +93,8 @@ async function decryptMoveBundle(encrypted, passphrase, subtle) {
  * never fetch the wasm module.
  */
 export class CygnusService {
-    constructor({storage, hsApi, secretFetcher, userId, deviceId, olm, getRandomValues, subtleCrypto, wasmSource}) {
+    constructor({storage, hsApi, secretFetcher, userId, deviceId, olm, getRandomValues, subtleCrypto, wasmSource, custodians}) {
+        this._custodians = custodians;
         this._storage = storage;
         this._hsApi = hsApi;
         this._secretFetcher = secretFetcher;
@@ -242,6 +243,7 @@ export class CygnusService {
                 selfSigningSeed: base64ToBase64Url(selfSigning),
                 deviceId: this._deviceId,
                 displayUserId: this._userId,
+                custodians: this._custodians,
                 log,
             });
         } catch (err) {

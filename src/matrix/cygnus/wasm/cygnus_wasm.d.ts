@@ -23,14 +23,26 @@ export function createDeviceCertificate(sender: string, master_seed: string, sel
  *
  * `ctxJson` is `{"senderMember":"<principal:device>","ancestors":[event_id...]}`
  * (`roomId` may be present and is ignored). `registryJson` is required for
- * `m.dmls.merge` and ignored otherwise.
+ * `m.dmls.merge` and `m.dmls.external_commit`; omitting it for either throws
+ * `bad_argument: registry_required`.
+ *
+ * For `m.dmls.commit`, a registry is optional. A fresh Add without one
+ * returns `rejected` with `uncertified:registry_required`; a replay of an
+ * already-held result (for example, after a Welcome) may return `applied`
+ * without a registry when its `GroupInfo` is validly signed by the session
+ * sender. A replay from anyone but the original committer is `rejected` with
+ * `mismatch:sender`. A new commit with a non-empty `plan` also needs the
+ * registry (`uncertified:registry_required`). Malformed `contentJson` for a
+ * loaded group returns `rejected` with
+ * reason `malformed`; malformed `ctxJson` throws `bad_argument`.
  *
  * Returns `{status:"applied", groupId, commitId, epoch, members,
  * extremityCount}`, `{status:"deferred", reason, extremityCount}`, or
  * `{status:"rejected", reason}`.
  *
  * # Errors
- * Throws for a malformed argument, an unknown group, or a missing registry.
+ * Throws for malformed `ctxJson` or other arguments, an unknown group, or a
+ * missing `registryJson` for `m.dmls.merge`/`m.dmls.external_commit`.
  */
 export function dmlsApplyCommit(group_id_json: string, event_type: string, content_json: string, ctx_json: string, registry_json?: string | null): string;
 
@@ -118,15 +130,18 @@ export function dmlsExportGroup(group_id_json: string): string;
  *
  * `targetJson` is the target extremity (`{mls_epoch, commit_id, event_id}`)
  * and `sourceContentJson` is the content of the event that produced it. Wasm
- * checks that the source content's `mls_epoch`/`commit_id` are the target's
- * and takes `group_info` from it.
+ * checks that the source content matches the target and takes `group_info`
+ * from it. `registryJson` must certify every leaf in the joined tree
+ * (historical certificates are accepted) and the joining device under an
+ * active device root. An uncertified tree returns `{status:"rejected",
+ * reason:"uncertified:leaf"}` and installs nothing.
  *
  * Returns `{eventType, content, groupId, commitId, epoch, members}`.
  *
  * # Errors
  * Throws for a malformed argument, a mismatched source, or an MLS failure.
  */
-export function dmlsExternalCommit(identity_json: string, device_seed_b64: string, room_id: string, target_json: string, source_content_json: string): string;
+export function dmlsExternalCommit(identity_json: string, device_seed_b64: string, room_id: string, target_json: string, source_content_json: string, registry_json: string): string;
 
 /**
  * Drop a group from wasm memory. The persisted blob is untouched.
@@ -157,10 +172,13 @@ export function dmlsImportGroup(state_b64: string): string;
 /**
  * Join a group from a received `m.dmls.welcome`.
  *
- * `welcomeContentJson` is the verified event content and `secretsB64` is the
- * stored secret for its `key_package_id`. A missing secret is
- * `{status:"wrong_key_package"}`. The group id comes from the content, so a
- * reboot replacement group joins the same way as a room-derived one.
+ * `welcomeContentJson` is the verified event content, `registryJson` contains
+ * the device roots and certificates for its joined tree, and `secretsB64` is
+ * the stored secret for its `key_package_id`. Historical certificates are
+ * accepted for existing tree members, while the joining leaf must be active.
+ * A missing secret is `{status:"wrong_key_package"}`. The group id comes
+ * from the content, so a reboot replacement group joins the same way as a
+ * room-derived one.
  *
  * Returns `{status:"applied", groupId, commitId, epoch, members}` or
  * `{status, reason}`.
@@ -168,7 +186,7 @@ export function dmlsImportGroup(state_b64: string): string;
  * # Errors
  * Throws for a malformed identity or an already loaded group.
  */
-export function dmlsJoinWelcome(identity_json: string, device_seed_b64: string, welcome_content_json: string, secrets_b64?: string | null): string;
+export function dmlsJoinWelcome(identity_json: string, device_seed_b64: string, welcome_content_json: string, registry_json: string, secrets_b64?: string | null): string;
 
 /**
  * Build a single-use key package and the secrets that redeem its Welcome.
@@ -186,7 +204,7 @@ export function dmlsKeyPackage(identity_json: string, device_seed_b64: string): 
  *
  * Inputs are as `dmlsPlanMerge`. The Commit resolves every requested state and
  * uses the plan's base. `keyPackagesJson` is an optional JSON array of
- * base64url KeyPackages, exactly one per member the plan Adds; a plan that
+ * base64url `KeyPackages`, exactly one per member the plan Adds; a plan that
  * needs an Add without it is `rejected` with `missing_key_package`.
  *
  * Returns `{status:"merged", eventType, content, groupId, commitId, epoch,
@@ -214,7 +232,7 @@ export function dmlsPlanMerge(group_id_json: string, requested_json: string, reg
 /**
  * Start a replacement group after unrecoverable state loss (00FD §11).
  *
- * `keyPackagesJson` is a JSON array of base64url serialized KeyPackages, one
+ * `keyPackagesJson` is a JSON array of base64url serialized `KeyPackages`, one
  * per member carried over. `baseJson` is the held old-group extremity
  * (`{mls_epoch, commit_id, event_id}`).
  *
@@ -223,7 +241,7 @@ export function dmlsPlanMerge(group_id_json: string, requested_json: string, reg
  * content with `dmlsWelcomeContent` once the new Commit's event id is known.
  *
  * # Errors
- * Throws for a malformed argument, a non-member KeyPackage, or an MLS failure.
+ * Throws for a malformed argument, a non-member `KeyPackage`, or an MLS failure.
  */
 export function dmlsReboot(group_id_json: string, device_seed_b64: string, reason: string, key_packages_json: string, base_json: string): string;
 
@@ -341,10 +359,10 @@ export function verifyDeviceSignature(event_json: string, sender: string, device
  * seed and master key the client sent, and return the genesis link.
  *
  * # Errors
- * Throws if the principal, link count, master key or commitment does not
- * match the request.
+ * Throws if the principal, link count, custodian, master key or commitment
+ * does not match the request.
  */
-export function verifyUserPrincipalResponse(rotation_seed: string, master_pub: string, principal: string, links: string[]): string;
+export function verifyUserPrincipalResponse(rotation_seed: string, master_pub: string, expected_custodian: string, principal: string, links: string[]): string;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
@@ -359,11 +377,11 @@ export interface InitOutput {
     readonly dmlsDecrypt: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly dmlsEncrypt: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly dmlsExportGroup: (a: number, b: number) => [number, number, number, number];
-    readonly dmlsExternalCommit: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
+    readonly dmlsExternalCommit: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly dmlsForget: (a: number, b: number) => [number, number];
     readonly dmlsHasGroup: (a: number, b: number) => [number, number, number];
     readonly dmlsImportGroup: (a: number, b: number) => [number, number, number, number];
-    readonly dmlsJoinWelcome: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+    readonly dmlsJoinWelcome: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
     readonly dmlsKeyPackage: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly dmlsMerge: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
     readonly dmlsPlanMerge: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
@@ -379,7 +397,7 @@ export interface InitOutput {
     readonly verifyChain: (a: number, b: number) => [number, number, number, number];
     readonly verifyCustodianSignature: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
     readonly verifyDeviceSignature: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
-    readonly verifyUserPrincipalResponse: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+    readonly verifyUserPrincipalResponse: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;

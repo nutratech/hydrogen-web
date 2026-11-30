@@ -34,6 +34,7 @@ const SERVER_A_LINKS = [
     "AQHUCt4cY_sK_sQxmSETcKGd8f-ZHqmoOYEv0I-kGvzvIAAAAAAAAAAB1AreHGP7Cv7EMZkhE3ChnfH_mR6pqDmBL9CPpBr87yCKugXi5WhUkH8s2il7gpcAwEd6SJBdTaBMuPyGTjjVY-1JKMYo0cLG6ukDOJBZlWEpWSc6XGP5NjbBRhSshzfRABBjaGF0LmV4YW1wbGUub3JngTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5R_TYGHVQw9Gxe6s_WWRrk0LN-Up85Q5Mi6p5VlMumtQT01Mg8_o3W8rUuTCtPEbLFP5_Ck_aN1STehH6yNT54C",
 ];
 const SERVER_B_GENESIS = "AQEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAg7Gv0i1IhpKcpkCxlcL6u2ayzB1720Ay5JfeWWc1rENBKsjJ0K7SrOhNovUYV5ObQIkq3GgFrr4UgozLJd4c3ABJzZWNvbmQuZXhhbXBsZS5uZXSFcxcdq1hojScgCD7ojQDA_5zkeJGcEKU9LXMbg0Nzs_z6puybzVddbcWe_ZvWgvgSIwGpMWWZUoysf866ICkD";
+const CUSTODIANS = {"chat.example.org": SERVER_A};
 const ROOM_ID = "!room";
 const ROOM_ID_2 = "!room2";
 
@@ -142,6 +143,7 @@ async function aliceIdentity(extraSeeds = [], {secretFetcher} = {}) {
         selfSigningSeed: SELF_SIGNING,
         deviceId: "HYDROGEN",
         displayUserId: "@alice:chat.example.org",
+        custodians: CUSTODIANS,
     });
     return {identity, crypto, storage, api, calls};
 }
@@ -221,8 +223,23 @@ export function tests() {
             await assert.rejects(CygnusIdentity.create({
                 storage: memoryStorage(), hsApi: api, crypto,
                 masterSeed: SELF_SIGNING, selfSigningSeed: USR_MSK,
-                deviceId: "HYDROGEN", displayUserId: "@alice:chat.example.org",
+                deviceId: "HYDROGEN", displayUserId: "@alice:chat.example.org", custodians: CUSTODIANS,
             }), /genesis master key differs from request/);
+        },
+        "refuses to create an identity without the configured custodian": async assert => {
+            for (const [custodians, expected] of [
+                [undefined, /no trusted Cygnus custodian/],
+                [{"other.example": SERVER_A}, /no trusted Cygnus custodian/],
+                [{"chat.example.org": "~" + USER_U.slice(1)}, /genesis custodian differs/],
+            ]) {
+                const crypto = await loadedCrypto([USR_ROT_1]);
+                const {api} = custodianApi(crypto);
+                await assert.rejects(CygnusIdentity.create({
+                    storage: memoryStorage(), hsApi: api, crypto, custodians,
+                    masterSeed: USR_MSK, selfSigningSeed: SELF_SIGNING,
+                    deviceId: "HYDROGEN", displayUserId: "@alice:chat.example.org",
+                }), expected);
+            }
         },
         "refuses a genesis link for another user ID": async assert => {
             const crypto = await loadedCrypto([USR_ROT_1]);
@@ -230,7 +247,7 @@ export function tests() {
             await assert.rejects(CygnusIdentity.create({
                 storage: memoryStorage(), hsApi: api, crypto,
                 masterSeed: USR_MSK, selfSigningSeed: SELF_SIGNING,
-                deviceId: "HYDROGEN", displayUserId: "@mallory:chat.example.org",
+                deviceId: "HYDROGEN", displayUserId: "@mallory:chat.example.org", custodians: CUSTODIANS,
             }), /custodian minted .* expected @mallory:chat.example.org/);
         },
         "rotation extends the chain and commits to a fresh key": async assert => {
@@ -795,7 +812,7 @@ export function tests() {
             await assert.rejects(CygnusIdentity.create({
                 storage: memoryStorage(), hsApi: api, crypto, secretFetcher: failing,
                 masterSeed: USR_MSK, selfSigningSeed: SELF_SIGNING,
-                deviceId: "HYDROGEN", displayUserId: "@alice:chat.example.org",
+                deviceId: "HYDROGEN", displayUserId: "@alice:chat.example.org", custodians: CUSTODIANS,
             }));
             assert.equal(failing.secrets.get(ROTATION_KEY_SECRET), "other device's key");
         },

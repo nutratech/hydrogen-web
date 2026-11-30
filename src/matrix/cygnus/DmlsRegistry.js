@@ -73,7 +73,8 @@ function isUint(value) {
 }
 
 /**
- * The event ids a merge's registry must be scoped to: the branches it resolves.
+ * The event ids a merge or plan-bearing commit's registry must be scoped to:
+ * the branches it resolves.
  * Each reference is `{mls_epoch, commit_id, event_id}`; the genesis reference
  * has no room event.
  * @param {object} content
@@ -94,8 +95,8 @@ export function requestedBranchEventIds(content) {
 }
 
 /**
- * Derive the canonical `registryJson` for one merge from a bundle of events the
- * caller has already verified.
+ * Derive the canonical `registryJson` for one merge or plan-bearing commit from
+ * a bundle of events the caller has already verified.
  *
  * The registry is a trust boundary: the bundle must contain the requested
  * branch events and, transitively, every event their `auth_events` cite. The
@@ -349,7 +350,8 @@ export function needsRegistry(event) {
 }
 
 /**
- * Fetch the tip bundle for a merge and derive its registry.
+ * Fetch the tip bundle for a merge or plan-bearing commit and derive its
+ * registry.
  *
  * Returns the registry JSON string on success, or `{deferred: reason}` when the
  * bundle is unavailable, incomplete, or fails a rule. `DmlsService` turns the

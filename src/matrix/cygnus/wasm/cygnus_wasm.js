@@ -86,14 +86,26 @@ export function createDeviceCertificate(sender, master_seed, self_signing_seed, 
  *
  * `ctxJson` is `{"senderMember":"<principal:device>","ancestors":[event_id...]}`
  * (`roomId` may be present and is ignored). `registryJson` is required for
- * `m.dmls.merge` and ignored otherwise.
+ * `m.dmls.merge` and `m.dmls.external_commit`; omitting it for either throws
+ * `bad_argument: registry_required`.
+ *
+ * For `m.dmls.commit`, a registry is optional. A fresh Add without one
+ * returns `rejected` with `uncertified:registry_required`; a replay of an
+ * already-held result (for example, after a Welcome) may return `applied`
+ * without a registry when its `GroupInfo` is validly signed by the session
+ * sender. A replay from anyone but the original committer is `rejected` with
+ * `mismatch:sender`. A new commit with a non-empty `plan` also needs the
+ * registry (`uncertified:registry_required`). Malformed `contentJson` for a
+ * loaded group returns `rejected` with
+ * reason `malformed`; malformed `ctxJson` throws `bad_argument`.
  *
  * Returns `{status:"applied", groupId, commitId, epoch, members,
  * extremityCount}`, `{status:"deferred", reason, extremityCount}`, or
  * `{status:"rejected", reason}`.
  *
  * # Errors
- * Throws for a malformed argument, an unknown group, or a missing registry.
+ * Throws for malformed `ctxJson` or other arguments, an unknown group, or a
+ * missing `registryJson` for `m.dmls.merge`/`m.dmls.external_commit`.
  * @param {string} group_id_json
  * @param {string} event_type
  * @param {string} content_json
@@ -436,8 +448,11 @@ export function dmlsExportGroup(group_id_json) {
  *
  * `targetJson` is the target extremity (`{mls_epoch, commit_id, event_id}`)
  * and `sourceContentJson` is the content of the event that produced it. Wasm
- * checks that the source content's `mls_epoch`/`commit_id` are the target's
- * and takes `group_info` from it.
+ * checks that the source content matches the target and takes `group_info`
+ * from it. `registryJson` must certify every leaf in the joined tree
+ * (historical certificates are accepted) and the joining device under an
+ * active device root. An uncertified tree returns `{status:"rejected",
+ * reason:"uncertified:leaf"}` and installs nothing.
  *
  * Returns `{eventType, content, groupId, commitId, epoch, members}`.
  *
@@ -448,13 +463,14 @@ export function dmlsExportGroup(group_id_json) {
  * @param {string} room_id
  * @param {string} target_json
  * @param {string} source_content_json
+ * @param {string} registry_json
  * @returns {string}
  */
-export function dmlsExternalCommit(identity_json, device_seed_b64, room_id, target_json, source_content_json) {
-    let deferred7_0;
-    let deferred7_1;
+export function dmlsExternalCommit(identity_json, device_seed_b64, room_id, target_json, source_content_json, registry_json) {
+    let deferred8_0;
+    let deferred8_1;
     try {
-        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4;
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5;
         try {
             ptr0 = passStringToWasm0(identity_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len0 = WASM_VECTOR_LEN;
@@ -466,7 +482,10 @@ export function dmlsExternalCommit(identity_json, device_seed_b64, room_id, targ
             len3 = WASM_VECTOR_LEN;
             ptr4 = passStringToWasm0(source_content_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len4 = WASM_VECTOR_LEN;
+            ptr5 = passStringToWasm0(registry_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len5 = WASM_VECTOR_LEN;
         } catch (e) {
+            if (ptr5) { wasm.__wbindgen_free(ptr5, len5 * 1, 1); }
             if (ptr4) { wasm.__wbindgen_free(ptr4, len4 * 1, 1); }
             if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
             if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
@@ -474,18 +493,18 @@ export function dmlsExternalCommit(identity_json, device_seed_b64, room_id, targ
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
             throw e;
         }
-        const ret = wasm.dmlsExternalCommit(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4);
-        var ptr6 = ret[0];
-        var len6 = ret[1];
+        const ret = wasm.dmlsExternalCommit(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5);
+        var ptr7 = ret[0];
+        var len7 = ret[1];
         if (ret[3]) {
-            ptr6 = 0; len6 = 0;
+            ptr7 = 0; len7 = 0;
             throw takeFromExternrefTable0(ret[2]);
         }
-        deferred7_0 = ptr6;
-        deferred7_1 = len6;
-        return getStringFromWasm0(ptr6, len6);
+        deferred8_0 = ptr7;
+        deferred8_1 = len7;
+        return getStringFromWasm0(ptr7, len7);
     } finally {
-        wasm.__wbindgen_free(deferred7_0, deferred7_1, 1);
+        wasm.__wbindgen_free(deferred8_0, deferred8_1, 1);
     }
 }
 
@@ -557,10 +576,13 @@ export function dmlsImportGroup(state_b64) {
 /**
  * Join a group from a received `m.dmls.welcome`.
  *
- * `welcomeContentJson` is the verified event content and `secretsB64` is the
- * stored secret for its `key_package_id`. A missing secret is
- * `{status:"wrong_key_package"}`. The group id comes from the content, so a
- * reboot replacement group joins the same way as a room-derived one.
+ * `welcomeContentJson` is the verified event content, `registryJson` contains
+ * the device roots and certificates for its joined tree, and `secretsB64` is
+ * the stored secret for its `key_package_id`. Historical certificates are
+ * accepted for existing tree members, while the joining leaf must be active.
+ * A missing secret is `{status:"wrong_key_package"}`. The group id comes
+ * from the content, so a reboot replacement group joins the same way as a
+ * room-derived one.
  *
  * Returns `{status:"applied", groupId, commitId, epoch, members}` or
  * `{status, reason}`.
@@ -570,14 +592,15 @@ export function dmlsImportGroup(state_b64) {
  * @param {string} identity_json
  * @param {string} device_seed_b64
  * @param {string} welcome_content_json
+ * @param {string} registry_json
  * @param {string | null} [secrets_b64]
  * @returns {string}
  */
-export function dmlsJoinWelcome(identity_json, device_seed_b64, welcome_content_json, secrets_b64) {
-    let deferred6_0;
-    let deferred6_1;
+export function dmlsJoinWelcome(identity_json, device_seed_b64, welcome_content_json, registry_json, secrets_b64) {
+    let deferred7_0;
+    let deferred7_1;
     try {
-        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4;
         try {
             ptr0 = passStringToWasm0(identity_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len0 = WASM_VECTOR_LEN;
@@ -585,27 +608,30 @@ export function dmlsJoinWelcome(identity_json, device_seed_b64, welcome_content_
             len1 = WASM_VECTOR_LEN;
             ptr2 = passStringToWasm0(welcome_content_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len2 = WASM_VECTOR_LEN;
-            ptr3 = isLikeNone(secrets_b64) ? 0 : passStringToWasm0(secrets_b64, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            ptr3 = passStringToWasm0(registry_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len3 = WASM_VECTOR_LEN;
+            ptr4 = isLikeNone(secrets_b64) ? 0 : passStringToWasm0(secrets_b64, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len4 = WASM_VECTOR_LEN;
         } catch (e) {
+            if (ptr4) { wasm.__wbindgen_free(ptr4, len4 * 1, 1); }
             if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
             if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
             if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
             throw e;
         }
-        const ret = wasm.dmlsJoinWelcome(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3);
-        var ptr5 = ret[0];
-        var len5 = ret[1];
+        const ret = wasm.dmlsJoinWelcome(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4);
+        var ptr6 = ret[0];
+        var len6 = ret[1];
         if (ret[3]) {
-            ptr5 = 0; len5 = 0;
+            ptr6 = 0; len6 = 0;
             throw takeFromExternrefTable0(ret[2]);
         }
-        deferred6_0 = ptr5;
-        deferred6_1 = len5;
-        return getStringFromWasm0(ptr5, len5);
+        deferred7_0 = ptr6;
+        deferred7_1 = len6;
+        return getStringFromWasm0(ptr6, len6);
     } finally {
-        wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
+        wasm.__wbindgen_free(deferred7_0, deferred7_1, 1);
     }
 }
 
@@ -656,7 +682,7 @@ export function dmlsKeyPackage(identity_json, device_seed_b64) {
  *
  * Inputs are as `dmlsPlanMerge`. The Commit resolves every requested state and
  * uses the plan's base. `keyPackagesJson` is an optional JSON array of
- * base64url KeyPackages, exactly one per member the plan Adds; a plan that
+ * base64url `KeyPackages`, exactly one per member the plan Adds; a plan that
  * needs an Add without it is `rejected` with `missing_key_package`.
  *
  * Returns `{status:"merged", eventType, content, groupId, commitId, epoch,
@@ -762,7 +788,7 @@ export function dmlsPlanMerge(group_id_json, requested_json, registry_json) {
 /**
  * Start a replacement group after unrecoverable state loss (00FD §11).
  *
- * `keyPackagesJson` is a JSON array of base64url serialized KeyPackages, one
+ * `keyPackagesJson` is a JSON array of base64url serialized `KeyPackages`, one
  * per member carried over. `baseJson` is the held old-group extremity
  * (`{mls_epoch, commit_id, event_id}`).
  *
@@ -771,7 +797,7 @@ export function dmlsPlanMerge(group_id_json, requested_json, registry_json) {
  * content with `dmlsWelcomeContent` once the new Commit's event id is known.
  *
  * # Errors
- * Throws for a malformed argument, a non-member KeyPackage, or an MLS failure.
+ * Throws for a malformed argument, a non-member `KeyPackage`, or an MLS failure.
  * @param {string} group_id_json
  * @param {string} device_seed_b64
  * @param {string} reason
@@ -1239,47 +1265,51 @@ export function verifyDeviceSignature(event_json, sender, device_id, public_key)
  * seed and master key the client sent, and return the genesis link.
  *
  * # Errors
- * Throws if the principal, link count, master key or commitment does not
- * match the request.
+ * Throws if the principal, link count, custodian, master key or commitment
+ * does not match the request.
  * @param {string} rotation_seed
  * @param {string} master_pub
+ * @param {string} expected_custodian
  * @param {string} principal
  * @param {string[]} links
  * @returns {string}
  */
-export function verifyUserPrincipalResponse(rotation_seed, master_pub, principal, links) {
-    let deferred6_0;
-    let deferred6_1;
+export function verifyUserPrincipalResponse(rotation_seed, master_pub, expected_custodian, principal, links) {
+    let deferred7_0;
+    let deferred7_1;
     try {
-        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4;
         try {
             ptr0 = passStringToWasm0(rotation_seed, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len0 = WASM_VECTOR_LEN;
             ptr1 = passStringToWasm0(master_pub, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len1 = WASM_VECTOR_LEN;
-            ptr2 = passStringToWasm0(principal, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            ptr2 = passStringToWasm0(expected_custodian, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len2 = WASM_VECTOR_LEN;
-            ptr3 = passArrayJsValueToWasm0(links, wasm.__wbindgen_malloc);
+            ptr3 = passStringToWasm0(principal, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len3 = WASM_VECTOR_LEN;
+            ptr4 = passArrayJsValueToWasm0(links, wasm.__wbindgen_malloc);
+            len4 = WASM_VECTOR_LEN;
         } catch (e) {
-            if (ptr3) { wasm.__externref_drop_slice(ptr3, len3); wasm.__wbindgen_free(ptr3, len3 * 4, 4); }
+            if (ptr4) { wasm.__externref_drop_slice(ptr4, len4); wasm.__wbindgen_free(ptr4, len4 * 4, 4); }
+            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
             if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
             if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
             throw e;
         }
-        const ret = wasm.verifyUserPrincipalResponse(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3);
-        var ptr5 = ret[0];
-        var len5 = ret[1];
+        const ret = wasm.verifyUserPrincipalResponse(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4);
+        var ptr6 = ret[0];
+        var len6 = ret[1];
         if (ret[3]) {
-            ptr5 = 0; len5 = 0;
+            ptr6 = 0; len6 = 0;
             throw takeFromExternrefTable0(ret[2]);
         }
-        deferred6_0 = ptr5;
-        deferred6_1 = len5;
-        return getStringFromWasm0(ptr5, len5);
+        deferred7_0 = ptr6;
+        deferred7_1 = len6;
+        return getStringFromWasm0(ptr6, len6);
     } finally {
-        wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
+        wasm.__wbindgen_free(deferred7_0, deferred7_1, 1);
     }
 }
 function __wbg_get_imports() {
