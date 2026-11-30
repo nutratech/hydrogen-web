@@ -143,7 +143,9 @@ function verifyUserEpochs(crypto, principal, epochEvents) {
         epochEvents.some(event => event.content.master_key !== master)) {
         return {reason: "bad_user_chain"};
     }
-    return {height: latestHeight, master};
+    // `latestHeight` is restated content; only the links are authenticated.
+    const tipHeight = Number(chain[chain.length - 1].parsed.height);
+    return {height: Math.min(latestHeight, tipHeight), master};
 }
 
 /**
@@ -174,9 +176,12 @@ export function requestedBranchEventIds(content) {
  *
  * The registry is a trust boundary: the bundle must contain the requested
  * branch events and, transitively, every event their `auth_events` cite. With
- * `crypto`, every event must hash to its ID, non-epoch events must carry a
- * valid device signature, and active user epochs must reconstruct one verified
+ * `crypto`, those events and every identity event used must hash to their IDs,
+ * non-epoch ones must carry a valid device signature, each device root a valid
+ * `master_signature`, and active user epochs must reconstruct one verified
  * genesis-first link chain whose master key matches their `master_key` field.
+ * A principal with a burn defers the build, since burn proofs can't yet be
+ * checked here.
  * The builder never falls back to current room state, never guesses at a
  * missing root or certificate, and never mutates the bundle. Any gap returns
  * `{reason}`, which keeps the apply or join deferred and changes nothing.
@@ -190,13 +195,12 @@ export function requestedBranchEventIds(content) {
  * @param {{principal: string, deviceId: string}[]} [input.revokedDevices]
  *     device IDs to revoke, resolved to keys through the ancestry's certificates
  * @param {object} [input.crypto] loaded `CygnusVerifier`-compatible checker.
- *     When supplied, every event's ID, every non-epoch device signature, and
- *     every user-epoch link chain is verified. Server/custodian signatures and
- *     `master_signature` are not checked here.
+ *     When supplied, the checks above run. Server/custodian signatures are
+ *     not checked here.
  * @returns {{registryJson: string}|{reason: string}}
  */
 export function buildRegistryJson({
-    events, requested, revoked, revokedDevices = [], crypto,
+    events, requested, revoked, revokedDevices = [], crypto, principals,
 }) {
     if (!Array.isArray(events)) {
         return defer("bundle_events");
@@ -251,16 +255,24 @@ export function buildRegistryJson({
     // Identity state is scoped to the requested branch, not to its
     // `auth_events`: those cite only the sender's own epoch and device root
     // (00FC §5.1), so a joiner would never see other members. The bundle is
-    // delivered for this branch, and every identity event below is verified on
-    // its own, so v1 trusts delivery for causal scoping and relies on the
-    // leaf-bound (height, generation) values plus the optional registry digest
-    // for anti-rollback.
+    // delivered for this branch, and every identity event used below is
+    // verified on its own. v1 trusts delivery for causal scoping and
+    // completeness; nothing here detects a withheld newer root.
     const identityEvents = events;
+    // `principals` optionally restricts the registry to the group's resulting
+    // tree (00FC §10.1, Rule 7). Without it, an unrelated room principal's
+    // incomplete identity events could defer every build.
+    const inScope = principal => !principals || principals.has(principal);
     if (crypto) {
         // The registry is only as trustworthy as the event IDs and signatures
         // it was derived from: auth_events and previous_root are hashes, so a
         // mutated event must never contribute identity state.
-        for (const event of ancestry.values()) {
+        // Certificate carriers outside the ancestry are verified below, once
+        // the principals with roots are known.
+        const upfront = new Set([...ancestry.values(), ...identityEvents.filter(
+            event => inScope(event.state_key) &&
+                (event.type === USER_EPOCH_TYPE || event.type === DEVICE_ROOT_TYPE))]);
+        for (const event of upfront) {
             const failure = verifyEvent(crypto, event);
             if (failure) {
                 return defer(failure);
@@ -274,7 +286,12 @@ export function buildRegistryJson({
         if (event.type !== USER_EPOCH_TYPE || event.content?.status !== "active") {
             continue;
         }
-        if (!isPrincipal(event.state_key) || event.sender !== event.state_key) {
+        if (!inScope(event.state_key)) {
+            continue;
+        }
+        // Any member may relay an epoch (00FC §5.3); the verified link chain
+        // authenticates it. Without `crypto` nothing does, so require self.
+        if (!isPrincipal(event.state_key) || (!crypto && event.sender !== event.state_key)) {
             return defer("bad_user_epoch");
         }
         const events = epochsByPrincipal.get(event.state_key) ?? [];
@@ -307,6 +324,19 @@ export function buildRegistryJson({
         }
     }
 
+    // A burned principal must never resolve from its earlier active state.
+    // Burn proofs can't be verified here, so don't revoke on one either.
+    const burned = identityEvents.filter(
+        event => event.type === USER_EPOCH_TYPE && event.content?.status === "burned" &&
+            inScope(event.state_key));
+    if (burned.some(burn => identityEvents.some(event =>
+        (event.type === DEVICE_ROOT_TYPE && event.state_key === burn.state_key) ||
+        (event.type === USER_EPOCH_TYPE && event.content?.status === "active" &&
+            event.state_key === burn.state_key) ||
+        (event.device_certificate !== undefined && event.sender === burn.state_key)))) {
+        return defer("principal_burned");
+    }
+
     // `m.room.device_root`: the complete chain per principal, ascending by
     // (userEpochHeight, generation). The native parser requires exactly that
     // principal-major order, so sort it here.
@@ -315,7 +345,10 @@ export function buildRegistryJson({
         if (event.type !== DEVICE_ROOT_TYPE) {
             continue;
         }
-        if (!isPrincipal(event.state_key) || event.sender !== event.state_key) {
+        if (!inScope(event.state_key)) {
+            continue;
+        }
+        if (!isPrincipal(event.state_key) || (!crypto && event.sender !== event.state_key)) {
             return defer("bad_device_root");
         }
         const content = event.content ?? {};
@@ -328,7 +361,11 @@ export function buildRegistryJson({
         }
         if (crypto) {
             const master = masterByPrincipal.get(event.state_key);
-            if (!master) {
+            // 00FC §2.5 keeps `master_key` identical across every user link, so
+            // one verified key covers all epoch heights. `height` is the root's
+            // claimed epoch height; a value above the authenticated epoch tip
+            // is not in this branch's causal past.
+            if (!master || height > master.height) {
                 return defer("missing_master_key");
             }
             if (typeof content.master_signature !== "string" ||
@@ -376,9 +413,6 @@ export function buildRegistryJson({
                     return defer("root_previous");
                 }
             }
-            if (root.previousRoot !== null && !ancestry.has(root.previousRoot)) {
-                return defer("root_previous");
-            }
             roots.push({
                 principal,
                 userEpochHeight: root.height,
@@ -401,11 +435,17 @@ export function buildRegistryJson({
         // Certificates outside the in-scope identity state (for example a
         // sender whose root this bundle does not carry) are not part of the
         // registry; they must not make an otherwise complete state fail.
-        if (!rootsByPrincipal.has(event.sender)) {
+        if (!inScope(event.sender) || !rootsByPrincipal.has(event.sender)) {
             continue;
         }
         if (!isPrincipal(event.sender) || !isObject(certificate)) {
             return defer("bad_certificate");
+        }
+        if (crypto) {
+            const failure = verifyEvent(crypto, event);
+            if (failure) {
+                return defer(failure);
+            }
         }
         const {version, device_id: deviceId, device_key: deviceKey,
             self_signing_key: selfSigningKey, self_signing_signature: selfSigningSignature,
@@ -533,15 +573,16 @@ export class DmlsRegistry {
      * any other commit is scoped to the event itself.
      * @param {string} roomId
      * @param {object} event a received commit, external commit or merge
+     * @param {Set<string>} [principals] principals in the resulting MLS tree
      * @returns {Promise<string|{deferred: string}>}
      */
-    async getRegistryJson(roomId, event) {
+    async getRegistryJson(roomId, event, principals) {
         const requested = recomputesPlan(event) ?
             requestedBranchEventIds(event.content) : [event.event_id];
         if (requested.length === 0) {
             return {deferred: "missing_requested"};
         }
-        return this.getRegistryJsonForBranches(roomId, requested);
+        return this.getRegistryJsonForBranches(roomId, requested, principals);
     }
 
     /**
@@ -550,9 +591,12 @@ export class DmlsRegistry {
      * `commit_event_id`, or an external commit's `target.event_id`).
      * @param {string} roomId
      * @param {string[]} requested branch event ids
+     * @param {Set<string>} [principals] principals in the resulting MLS tree;
+     *     out-of-scope identity state is ignored. `undefined` keeps the whole
+     *     bundle, which an unrelated principal can stall.
      * @returns {Promise<string|{deferred: string}>}
      */
-    async getRegistryJsonForBranches(roomId, requested) {
+    async getRegistryJsonForBranches(roomId, requested, principals) {
         if (!Array.isArray(requested) || requested.length === 0) {
             return {deferred: "missing_requested"};
         }
@@ -587,7 +631,7 @@ export class DmlsRegistry {
             return {deferred: "revocations_unavailable"};
         }
         const result = buildRegistryJson({
-            events, requested, revoked,
+            events, requested, revoked, principals,
             revokedDevices: this._getRevokedDevices?.() ?? [],
             crypto: this._crypto,
         });

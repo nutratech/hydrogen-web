@@ -100,6 +100,31 @@ function reasonsHarness() {
     };
 }
 
+/** `household()` with links and certificates, plus a permissive verifier. */
+function verifiedHousehold() {
+    const input = household();
+    const byPrincipal = {[P1]: "l1", [P2]: "l2"};
+    for (const event of input.events) {
+        if (event.type === "m.room.user_epoch") {
+            event.content.links = [byPrincipal[event.state_key]];
+        } else if (!event.device_certificate) {
+            event.device_certificate = event.sender === P1
+                ? certificate("D1", DEVICE1, SELF1)
+                : certificate("D2", DEVICE2, SELF2);
+        }
+    }
+    const crypto = {
+        verifyEventId: () => ({ok: true}),
+        verifyDeviceSignature: () => ({ok: true}),
+        verifyDeviceRootMaster: () => ({ok: true}),
+        parseLink: link => ({master_key: {l1: MASTER1, l2: MASTER2}[link], height: "7"}),
+        verifyChain: links => ({ok: true, principal: links[0] === "l1" ? P1 : P2}),
+    };
+    // Only Alice's branch is requested, so Bob's identity events are outside
+    // its `auth_events` ancestry.
+    return {...input, requested: ["$branch1"], crypto};
+}
+
 export function tests() {
     const mutateAndBuild = reasonsHarness();
 
@@ -143,6 +168,18 @@ export function tests() {
             const {registryJson} = buildRegistryJson(household({extra: [m4]}));
             const parsed = JSON.parse(registryJson);
             assert.equal(parsed.certificates.some(entry => entry.principal === P4), false);
+        },
+
+        "ignores out-of-scope principals when a principal set is supplied": assert => {
+            const input = household({extra: [
+                root(P3, SELF1, 7, 1, null, "$root3", []),
+            ]});
+            assert.deepEqual(buildRegistryJson(input), {reason: "missing_master_key"});
+            const scoped = buildRegistryJson({...input, principals: new Set([P1, P2])});
+            assert.equal(typeof scoped.registryJson, "string", scoped.reason);
+            const parsed = JSON.parse(scoped.registryJson);
+            assert.equal(parsed.roots.some(entry => entry.principal === P3), false);
+            assert.equal(parsed.masterKeys.some(entry => entry.principal === P3), false);
         },
 
         "defers when a requested branch is not in the bundle": assert => {
@@ -312,6 +349,79 @@ export function tests() {
             assert.deepEqual(parsed.revoked, [key]);
             assert.deepEqual(buildRegistryJson({...input, revoked: ["not-a-key"]}),
                 {reason: "bad_revocation"});
+        },
+
+        "accepts another member's rotated root outside the branch's auth ancestry": assert => {
+            const input = verifiedHousehold();
+            const rotated = root(P2, SELF2, 7, 2, "$root2", "$root2b", ["$epoch2", "$root2"]);
+            rotated.device_certificate = certificate("D2", DEVICE2, SELF2);
+            input.events.push(rotated);
+            const result = buildRegistryJson(input);
+            assert.equal(typeof result.registryJson, "string", result.reason);
+        },
+
+        "verifies identity events outside the branch's auth ancestry": assert => {
+            for (const id of ["$epoch2", "$root2", "$member2"]) {
+                const input = verifiedHousehold();
+                const crypto = {...input.crypto,
+                    verifyEventId: event => ({ok: event.event_id !== id})};
+                assert.deepEqual(buildRegistryJson({...input, crypto}), {reason: "bad_event_id"}, id);
+            }
+            for (const id of ["$root2", "$member2"]) {
+                const input = verifiedHousehold();
+                const bad = input.events.find(event => event.event_id === id);
+                const crypto = {...input.crypto,
+                    verifyDeviceSignature: event => ({ok: event !== bad})};
+                assert.deepEqual(buildRegistryJson({...input, crypto}), {reason: "bad_signature"}, id);
+            }
+        },
+
+        "accepts a relayed active user epoch once its chain is verified": assert => {
+            const input = verifiedHousehold();
+            input.events.find(event => event.event_id === "$epoch2").sender = P1;
+            const result = buildRegistryJson(input);
+            assert.equal(typeof result.registryJson, "string", result.reason);
+            delete input.crypto;
+            assert.deepEqual(buildRegistryJson(input), {reason: "bad_user_epoch"});
+        },
+
+        "accepts a relayed device root once its master signature verifies": assert => {
+            const input = verifiedHousehold();
+            const relayed = input.events.find(event => event.event_id === "$root2");
+            relayed.sender = P1;
+            relayed.device_certificate = certificate("D1", DEVICE1, SELF1);
+            const result = buildRegistryJson(input);
+            assert.equal(typeof result.registryJson, "string", result.reason);
+            delete input.crypto;
+            assert.deepEqual(buildRegistryJson(input), {reason: "bad_device_root"});
+        },
+
+        "defers when a root is above the verified user epoch height": assert => {
+            const input = verifiedHousehold();
+            // The unverified content height must not raise the link tip height.
+            input.events.find(event => event.event_id === "$epoch2").content.height = 8;
+            input.events.find(event => event.event_id === "$root2").content.user_epoch_height = 8;
+            assert.deepEqual(buildRegistryJson(input), {reason: "missing_master_key"});
+        },
+
+        "never resolves a burned principal as active": assert => {
+            const burn = {
+                event_id: "$burn2", type: "m.room.user_epoch", state_key: P2, sender: P1,
+                auth_events: ["$epoch2"], content: {status: "burned"},
+            };
+            const whole = household({extra: [burn]});
+            assert.deepEqual(buildRegistryJson(whole), {reason: "principal_burned"});
+            // A tip bundle carries the burn in place of the active epoch.
+            const tip = household({extra: [burn]});
+            tip.requested = ["$branch1"];
+            tip.events = tip.events.filter(event => !["$epoch2", "$branch2"].includes(event.event_id));
+            for (const event of tip.events) {
+                event.auth_events = event.auth_events.filter(id => id !== "$epoch2");
+            }
+            assert.deepEqual(buildRegistryJson(tip), {reason: "principal_burned"});
+            // A burn for a principal with no identity state is irrelevant.
+            const unrelated = household({extra: [{...burn, state_key: P3, auth_events: []}]});
+            assert.equal(typeof buildRegistryJson(unrelated).registryJson, "string");
         },
 
         "reads the resolved branch event ids, skipping the genesis reference": assert => {

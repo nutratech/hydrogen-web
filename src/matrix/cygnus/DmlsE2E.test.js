@@ -7,15 +7,13 @@ Please see LICENSE files in the repository root for full details.
 
 // Two clients and a fake homeserver, with the real wasm, registry builder,
 // DMLS service and storage. Events follow the MSC00FC shapes and are really
-// signed. Run it with `scripts/test-node18.sh`'s impunity command, using this
-// file as the entry point. It is not in that script's list because it is slow
-// and exercises the real wasm. The spec-style bundle includes the new
-// principal-scoped identity events (MSC00FC §10.1), so both cases run without
-// workarounds.
+// signed. It runs as part of `scripts/test-node18.sh`; the spec-style bundle
+// includes the new principal-scoped identity events (MSC00FC §10.1), so both
+// cases run without workarounds.
 
 import * as wasm from "./wasm/cygnus_wasm.js";
 import {DmlsService, DMLS_EVENT_TYPES} from "./DmlsService.js";
-import {DmlsRegistry, canonicalJson} from "./DmlsRegistry.js";
+import {DmlsRegistry, canonicalJson, requestedBranchEventIds} from "./DmlsRegistry.js";
 import {CygnusCrypto} from "./CygnusCrypto.js";
 import {createMockStorage} from "../../mocks/Storage";
 import {webcrypto} from "node:crypto";
@@ -110,16 +108,25 @@ async function setup(assert) {
 
         // MSC00FC §9: a bundle promises the extremities and what the caller can
         // cite. §10.1 adds each group principal's identity state at the
-        // branch. `fullBundle` instead returns the whole room.
+        // branch. The mock slices at the requested branch, so a client can
+        // never see a later room tip; `fullBundle` still only widens what is
+        // visible up to that point.
         const identityTypes = new Set(["m.room.user_epoch", "m.room.device_root", "m.room.member"]);
+        let bundleLimit = events.length - 1;
+        const limitTo = ids => {
+            const indexes = ids
+                .map(id => events.findIndex(event => event.event_id === id))
+                .filter(index => index >= 0);
+            bundleLimit = Math.max(...indexes, bundleLimit);
+        };
+        const visibleEvents = () => events.slice(0, bundleLimit + 1);
         const hsApi = {cygnusTipBundle: () => ({response: async () => {
-            // Read the live event list: a later member's identity events must
-            // be part of the bundle fetched at the commit that adds them.
-            const identityEvents = events.filter(event => identityTypes.has(event.type));
+            const visible = visibleEvents();
+            const identityEvents = visible.filter(event => identityTypes.has(event.type));
             return {
-                events: fullBundle ? events.slice() :
+                events: fullBundle ? visible :
                     [...new Set([...own, ...identityEvents,
-                        events[events.length - 1], ...latestCommit()])],
+                        ...visible.filter(e => e.type === DMLS_EVENT_TYPES.commit).slice(-1)])],
             };
         }})};
         const registry = new DmlsRegistry({
@@ -136,14 +143,18 @@ async function setup(assert) {
                 auth_events: own.map(e => e.event_id),
             }, signer).event_id,
             sendToDevice: async (type, payload) => toDevice.push({type, payload}),
-            getRegistryJson: (roomId, event) => registry.getRegistryJson(roomId, event),
-            getJoinRegistryJson: (roomId, ids) => registry.getRegistryJsonForBranches(roomId, ids),
+            getRegistryJson: (roomId, event) => {
+                const ids = event.type === "m.dmls.merge"
+                    ? requestedBranchEventIds(event.content) : [event.event_id];
+                limitTo(ids);
+                return registry.getRegistryJson(roomId, event);
+            },
+            getJoinRegistryJson: (roomId, ids) => {
+                limitTo(ids);
+                return registry.getRegistryJsonForBranches(roomId, ids);
+            },
         });
         return {user, service: makeService()};
-    }
-
-    function latestCommit() {
-        return events.filter(e => e.type === DMLS_EVENT_TYPES.commit).slice(-1);
     }
 
     return {events, toDevice, client};
