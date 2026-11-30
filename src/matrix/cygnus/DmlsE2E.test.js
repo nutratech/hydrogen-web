@@ -3,16 +3,15 @@ SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Element-Commercial
 Please see LICENSE files in the repository root for full details.
 */
 
-/* global globalThis, process */
+/* global globalThis */
 
 // Two clients and a fake homeserver, with the real wasm, registry builder,
 // DMLS service and storage. Events follow the MSC00FC shapes and are really
 // signed. Run it with `scripts/test-node18.sh`'s impunity command, using this
-// file as the entry point. It is not in that script's list because it fails:
-// `DMLS_E2E_WORKAROUNDS` (comma separated) patches over known gaps to show what
-// works past them. With it unset nothing is patched. The whole-room case needs
-// member-scope (the registry omits other members' certificates). The spec tip
-// bundle case fails either way.
+// file as the entry point. It is not in that script's list because it is slow
+// and exercises the real wasm. The spec-style bundle includes the new
+// principal-scoped identity events (MSC00FC §10.1), so both cases run without
+// workarounds.
 
 import * as wasm from "./wasm/cygnus_wasm.js";
 import {DmlsService, DMLS_EVENT_TYPES} from "./DmlsService.js";
@@ -42,9 +41,12 @@ const USERS = {
         genesis: "AQIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC98hIB5ZNfOzRGaxl6GtllcJGhHJOsoUtuQyOZEXDCNdQK3hxj-wr-xDGZIRNwoZ3x_5keqag5gS_Qj6Qa_O8gAWNVaRwXio_5EAenR4r7lV73NSxj57JXA5hM94sm4hpWABVAYm9iOmNoYXQuZXhhbXBsZS5vcmc",
         masterSeed: seed(0x45), selfSigningSeed: seed(0x46), deviceId: "BOB1", deviceSeed: seed(0x47),
     },
+    carol: {
+        principal: "@xkBi28VJV1K_OuzPty1jZorTRO7Ad4Rw-Y4ROk4XRE4",
+        genesis: "AQIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACHU3feEHa40K51GH8uCfARlkBPk0qOvf_zX6mlLEs6p9QK3hxj-wr-xDGZIRNwoZ3x_5keqag5gS_Qj6Qa_O8gAcaCJjfH0xDsV2J74AuiWdJTdJ9Kr2REcM_75To19zJCABdAY2Fyb2w6Y2hhdC5leGFtcGxlLm9yZw",
+        masterSeed: seed(0x55), selfSigningSeed: seed(0x56), deviceId: "CAROL1", deviceSeed: seed(0x54),
+    },
 };
-
-const workarounds = new Set((process.env.DMLS_E2E_WORKAROUNDS || "").split(",").filter(Boolean));
 
 let wasmBytes;
 
@@ -86,16 +88,17 @@ async function setup(assert) {
             type: "m.room.user_epoch", state_key: user.principal, sender: user.principal,
             auth_events: [], content,
         });
-        // The DMLS registry needs a device root (MSC00FD). The fixture cites it
-        // in `auth_events` so the builder can find it; MSC00FC §5.1 does not
-        // yet select it, and nothing here runs room authorization. The
-        // builder does not check `master_signature`, so it is a placeholder.
+        // The DMLS registry needs a device root (MSC00FD). It cites the
+        // sender's epoch, and the master signature binds it to that epoch's
+        // master key (MSC00FC §5.2.1).
+        const selfSigningKey = crypto.publicKey(user.selfSigningSeed);
         const deviceRoot = addEvent({
             type: "m.room.device_root", state_key: user.principal, sender: user.principal,
             auth_events: [epoch.event_id], content: {
-                self_signing_key: crypto.publicKey(user.selfSigningSeed),
+                self_signing_key: selfSigningKey,
                 user_epoch_height: 0, generation: 1, previous_root: null,
-                master_signature: "unchecked",
+                master_signature: crypto.signDeviceRootMaster(
+                    user.principal, 0, 1, selfSigningKey, null, user.masterSeed),
             },
         }, signer);
         const member = addEvent({
@@ -105,29 +108,24 @@ async function setup(assert) {
         }, signer);
         const own = [epoch, deviceRoot, member];
 
-        // MSC00FC §9: a bundle promises the extremities and what the *caller*
-        // can cite. `fullBundle` instead returns the whole room.
-        const hsApi = {cygnusTipBundle: () => ({response: async () => ({
-            events: fullBundle ? events.slice() :
-                [...new Set([...own, events[events.length - 1], ...latestCommit()])],
-        })})};
+        // MSC00FC §9: a bundle promises the extremities and what the caller can
+        // cite. §10.1 adds each group principal's identity state at the
+        // branch. `fullBundle` instead returns the whole room.
+        const identityTypes = new Set(["m.room.user_epoch", "m.room.device_root", "m.room.member"]);
+        const hsApi = {cygnusTipBundle: () => ({response: async () => {
+            // Read the live event list: a later member's identity events must
+            // be part of the bundle fetched at the commit that adds them.
+            const identityEvents = events.filter(event => identityTypes.has(event.type));
+            return {
+                events: fullBundle ? events.slice() :
+                    [...new Set([...own, ...identityEvents,
+                        events[events.length - 1], ...latestCommit()])],
+            };
+        }})};
         const registry = new DmlsRegistry({
             hsApi, crypto, getRevokedDeviceKeys: async () => [],
         });
-        const forBranches = registry.getRegistryJsonForBranches.bind(registry);
-        registry.getRegistryJsonForBranches = (roomId, ids) => forBranches(roomId, scoped(ids));
         const storage = await createMockStorage();
-        // The builder takes certificates only from the requested events' auth
-        // ancestry. This also requests each member's key package or commit,
-        // whose ancestry holds that member's identity events.
-        const scoped = ids => {
-            if (!workarounds.has("member-scope")) {
-                return ids;
-            }
-            const latestBySender = new Map(events
-                .filter(e => e.type.startsWith("m.dmls.")).map(e => [e.sender, e.event_id]));
-            return [...new Set([...ids, ...latestBySender.values()])];
-        };
         const makeService = () => new DmlsService({
             storage,
             getIdentity: () => ({...user, isRetired: false, isHandoffPending: false}),
@@ -159,6 +157,12 @@ function takeTurn(groupId) {
     if (groupId && wasm.dmlsHasGroup(groupId)) {
         wasm.dmlsForget(groupId);
     }
+}
+
+/** The content of the most recent Welcome delivered to a device. */
+function latestWelcome(room) {
+    const message = room.toDevice[room.toDevice.length - 1];
+    return Object.values(Object.values(message.payload.messages)[0])[0];
 }
 
 async function aliceAddsBobAndCommitsAgain(assert, {fullBundle}) {
@@ -200,11 +204,64 @@ async function aliceAddsBobAndCommitsAgain(assert, {fullBundle}) {
     }
 }
 
+async function carolJoinsAfterBob(assert, {fullBundle}) {
+    const room = await setup(assert);
+    const alice = await room.client(USERS.alice, {fullBundle});
+    const bob = await room.client(USERS.bob, {fullBundle});
+
+    const bobPackage = await bob.service.publishKeyPackage(ROOM);
+    const addBob = await alice.service.sendCommit(
+        ROOM, JSON.stringify({op: "add", keyPackage: bobPackage.content.key_package}), undefined);
+    takeTurn(addBob.groupId);
+    const bobJoined = await bob.service.handleToDevice({
+        type: DMLS_EVENT_TYPES.welcome, content: latestWelcome(room),
+    });
+    assert.equal(bobJoined.status, "applied", `bob join: ${JSON.stringify(bobJoined)}`);
+
+    // Bob's join left his group loaded; drop it before Alice's next send.
+    takeTurn(addBob.groupId);
+    const carol = await room.client(USERS.carol, {fullBundle});
+    const carolPackage = await carol.service.publishKeyPackage(ROOM);
+    const addCarol = await alice.service.sendCommit(
+        ROOM, JSON.stringify({op: "add", keyPackage: carolPackage.content.key_package}),
+        JSON.stringify({mls_epoch: addBob.epoch, commit_id: addBob.commitId, event_id: addBob.eventId}));
+
+    // Bob is already a member: applying this commit needs Alice's and Carol's
+    // identity state, which the commit's auth_events deliberately do not cite.
+    takeTurn(addCarol.groupId);
+    const applied = await bob.service.handleRoomEvent(
+        ROOM, room.events.find(event => event.event_id === addCarol.eventId));
+    assert.equal(applied.status, "applied", `bob applies Carol's add: ${JSON.stringify(applied)}`);
+
+    takeTurn(addCarol.groupId);
+    const carolJoined = await carol.service.handleToDevice({
+        type: DMLS_EVENT_TYPES.welcome, content: latestWelcome(room),
+    });
+    assert.equal(carolJoined.status, "applied", `carol join: ${JSON.stringify(carolJoined)}`);
+
+    takeTurn(addCarol.groupId);
+    const encrypted = await alice.service._readLocked(addCarol.groupId, () =>
+        wasm.dmlsEncrypt(addCarol.groupId, alice.user.deviceSeed, ROOM, "m.room.message",
+            '{"body":"welcome carol"}', undefined));
+    for (const receiver of [bob, carol]) {
+        takeTurn(addCarol.groupId);
+        const decrypted = await receiver.service._readLocked(addCarol.groupId, () =>
+            wasm.dmlsDecrypt(addCarol.groupId, JSON.stringify(encrypted.content), ROOM));
+        assert.equal(decrypted.status, "ok",
+            `decrypt by ${receiver.user.deviceId}: ${JSON.stringify(decrypted)}`);
+        takeTurn(addCarol.groupId);
+    }
+}
+
 export function tests() {
     return {
         "e2e: Bob joins and applies the next commit (whole room in bundle)": assert =>
             aliceAddsBobAndCommitsAgain(assert, {fullBundle: true}),
         "e2e: Bob joins and applies the next commit (spec tip bundle)": assert =>
             aliceAddsBobAndCommitsAgain(assert, {fullBundle: false}),
+        "e2e: Carol joins after Bob and he applies it (whole room in bundle)": assert =>
+            carolJoinsAfterBob(assert, {fullBundle: true}),
+        "e2e: Carol joins after Bob and he applies it (spec tip bundle)": assert =>
+            carolJoinsAfterBob(assert, {fullBundle: false}),
     };
 }

@@ -124,16 +124,25 @@ export function tests() {
             assert.equal(registryJson, canonicalJson(parsed));
         },
 
-        "scopes entries to the requested branches' auth ancestry": assert => {
+        "includes verified identity state from the whole branch bundle": assert => {
             const e3 = epoch(P3, b64u(fill(0x43)), 7, "$epoch3");
             const r3 = root(P3, b64u(fill(0x53)), 7, 1, null, "$root3", ["$epoch3"]);
             const m3 = member(P3, "$member3", certificate("D3", b64u(fill(0x63)), b64u(fill(0x53))), ["$epoch3", "$root3"]);
             const {registryJson} = buildRegistryJson(household({extra: [e3, r3, m3]}));
             const parsed = JSON.parse(registryJson);
-            assert.equal(parsed.masterKeys.some(entry => entry.principal === P3), false);
-            assert.equal(parsed.roots.some(entry => entry.principal === P3), false);
-            assert.equal(parsed.certificates.some(entry => entry.principal === P3), false);
+            assert.equal(parsed.masterKeys.some(entry => entry.principal === P3), true);
+            assert.equal(parsed.roots.some(entry => entry.principal === P3), true);
+            assert.equal(parsed.certificates.some(entry => entry.principal === P3), true);
             assert.equal(parsed.certificates.every(entry => isB64u32(entry.certificate.device_key)), true);
+        },
+
+        "ignores a certificate whose principal has no root in the bundle": assert => {
+            const P4 = b64u(fill(0x44));
+            const m4 = member(P4, "$member4",
+                certificate("D4", b64u(fill(0x64)), b64u(fill(0x54))), []);
+            const {registryJson} = buildRegistryJson(household({extra: [m4]}));
+            const parsed = JSON.parse(registryJson);
+            assert.equal(parsed.certificates.some(entry => entry.principal === P4), false);
         },
 
         "defers when a requested branch is not in the bundle": assert => {
@@ -271,6 +280,7 @@ export function tests() {
             const crypto = {
                 verifyEventId: (event, id) => ({ok: event.event_id === id}),
                 verifyDeviceSignature: () => ({ok: true}),
+                verifyDeviceRootMaster: () => ({ok: true}),
                 parseLink: link => ({master_key: links[link], height: "7"}),
                 verifyChain: candidate => ({
                     ok: true,
@@ -287,6 +297,12 @@ export function tests() {
             };
             assert.deepEqual(buildRegistryJson({...input, crypto: badChain}),
                 {reason: "bad_user_chain"});
+            const badRootSignature = {
+                ...crypto,
+                verifyDeviceRootMaster: () => ({ok: false}),
+            };
+            assert.deepEqual(buildRegistryJson({...input, crypto: badRootSignature}),
+                {reason: "bad_device_root_signature"});
         },
 
         "validates revocations and deduplicates them": assert => {

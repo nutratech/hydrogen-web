@@ -159,6 +159,19 @@ export class CygnusVerifier {
     }
 
     /**
+     * Verify an `m.room.device_root` master signature (00FC §5.2.1). The tuple
+     * is bound to `principal`, the epoch height and generation, the
+     * self-signing key, and `previousRoot` (null for the first root).
+     */
+    verifyDeviceRootMaster(principal, height, generation, selfSigningKey, previousRoot, masterKey, signature) {
+        return this._run(() => {
+            wasm.verifyDeviceRootMaster(principal, String(height), String(generation),
+                selfSigningKey, previousRoot ?? undefined, masterKey, signature);
+            return {};
+        });
+    }
+
+    /**
      * `height` is the custodian's signing height; `publicKey` is its key at
      * that height, unpadded base64url. The wasm API takes the height as a
      * decimal string because protocol heights are `u64`.

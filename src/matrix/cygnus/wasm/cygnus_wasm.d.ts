@@ -303,6 +303,20 @@ export function publicKey(seed: string): string;
 export function rotationCommitment(rotation_seed: string): string;
 
 /**
+ * Sign an `m.room.device_root` tuple with the principal's master key and
+ * return the unpadded base64url signature.
+ *
+ * `userEpochHeight` and `generation` are decimal strings, since protocol
+ * heights exceed what a JS number represents exactly. `previousRoot` is empty
+ * for the first root at an epoch height, otherwise the event ID being replaced.
+ *
+ * # Errors
+ * Throws for a non-user principal, a zero generation, a malformed
+ * `previousRoot`, or a malformed seed or self-signing key.
+ */
+export function signDeviceRootMaster(principal: string, user_epoch_height: string, generation: string, self_signing_key: string, previous_root: string | null | undefined, master_seed: string): string;
+
+/**
  * Set the content hash and add the device signature to an event that
  * already carries its `device_certificate`; returns the signed event JSON.
  * The custodian signature is added by the server.
@@ -345,6 +359,18 @@ export function verifyChain(links: string[]): string;
  * Throws if the signature entry is missing, malformed or invalid.
  */
 export function verifyCustodianSignature(event_json: string, custodian: string, height: string, public_key: string): void;
+
+/**
+ * Verify an `m.room.device_root` tuple against the master key from the
+ * principal's active user epoch.
+ *
+ * `userEpochHeight` and `generation` are decimal strings. `previousRoot` is
+ * empty or `null` for the first root at an epoch height.
+ *
+ * # Errors
+ * Throws when the tuple is malformed or the master signature does not verify.
+ */
+export function verifyDeviceRootMaster(principal: string, user_epoch_height: string, generation: string, self_signing_key: string, previous_root: string | null | undefined, master_key: string, signature: string): void;
 
 /**
  * Verify a device's signature over an event against its certified key.
@@ -392,10 +418,12 @@ export interface InitOutput {
     readonly parsePrincipal: (a: number, b: number) => [number, number, number, number];
     readonly publicKey: (a: number, b: number) => [number, number, number, number];
     readonly rotationCommitment: (a: number, b: number) => [number, number, number, number];
+    readonly signDeviceRootMaster: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly signEvent: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly userSuccessor: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly verifyChain: (a: number, b: number) => [number, number, number, number];
     readonly verifyCustodianSignature: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
+    readonly verifyDeviceRootMaster: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => [number, number];
     readonly verifyDeviceSignature: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
     readonly verifyUserPrincipalResponse: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;

@@ -79,6 +79,15 @@ export class CygnusCrypto extends CygnusVerifier {
     }
 
     /**
+     * Sign an `m.room.device_root` tuple with the master key (00FC §5.2.1).
+     * `previousRoot` is null for the first root at an epoch height.
+     */
+    signDeviceRootMaster(principal, height, generation, selfSigningKey, previousRoot, masterSeed) {
+        return this._call(() => wasm.signDeviceRootMaster(principal, String(height),
+            String(generation), selfSigningKey, previousRoot ?? undefined, masterSeed));
+    }
+
+    /**
      * Set the content hash and add the device signature. The event must
      * already carry its `device_certificate`; the custodian adds its own
      * signature after `send_signed`.

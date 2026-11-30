@@ -248,7 +248,14 @@ export function buildRegistryJson({
             queue.push(authEvent);
         }
     }
-    const inAuthAncestry = [...ancestry.values()].filter(event => !requested.includes(event.event_id));
+    // Identity state is scoped to the requested branch, not to its
+    // `auth_events`: those cite only the sender's own epoch and device root
+    // (00FC §5.1), so a joiner would never see other members. The bundle is
+    // delivered for this branch, and every identity event below is verified on
+    // its own, so v1 trusts delivery for causal scoping and relies on the
+    // leaf-bound (height, generation) values plus the optional registry digest
+    // for anti-rollback.
+    const identityEvents = events;
     if (crypto) {
         // The registry is only as trustworthy as the event IDs and signatures
         // it was derived from: auth_events and previous_root are hashes, so a
@@ -263,7 +270,7 @@ export function buildRegistryJson({
 
     // `m.room.user_epoch`: one master key per principal, at the highest height.
     const epochsByPrincipal = new Map();
-    for (const event of inAuthAncestry) {
+    for (const event of identityEvents) {
         if (event.type !== USER_EPOCH_TYPE || event.content?.status !== "active") {
             continue;
         }
@@ -304,7 +311,7 @@ export function buildRegistryJson({
     // (userEpochHeight, generation). The native parser requires exactly that
     // principal-major order, so sort it here.
     const rootsByPrincipal = new Map();
-    for (const event of inAuthAncestry) {
+    for (const event of identityEvents) {
         if (event.type !== DEVICE_ROOT_TYPE) {
             continue;
         }
@@ -318,6 +325,17 @@ export function buildRegistryJson({
         if (!isB64u32(content.self_signing_key) || !isUint(height) || !isUint(generation) ||
             generation < 1 || (previousRoot !== null && typeof previousRoot !== "string")) {
             return defer("bad_device_root");
+        }
+        if (crypto) {
+            const master = masterByPrincipal.get(event.state_key);
+            if (!master) {
+                return defer("missing_master_key");
+            }
+            if (typeof content.master_signature !== "string" ||
+                !crypto.verifyDeviceRootMaster(event.state_key, height, generation,
+                    content.self_signing_key, previousRoot, master.key, content.master_signature).ok) {
+                return defer("bad_device_root_signature");
+            }
         }
         const roots = rootsByPrincipal.get(event.state_key) ?? [];
         roots.push({height, generation, eventId: event.event_id, key: content.self_signing_key, previousRoot});
@@ -375,9 +393,15 @@ export function buildRegistryJson({
     // recognise and remove a device that rotated.
     const certificateByDeviceKey = new Map();
     const certificates = [];
-    for (const event of inAuthAncestry) {
+    for (const event of identityEvents) {
         const certificate = event.device_certificate;
         if (certificate === undefined) {
+            continue;
+        }
+        // Certificates outside the in-scope identity state (for example a
+        // sender whose root this bundle does not carry) are not part of the
+        // registry; they must not make an otherwise complete state fail.
+        if (!rootsByPrincipal.has(event.sender)) {
             continue;
         }
         if (!isPrincipal(event.sender) || !isObject(certificate)) {
