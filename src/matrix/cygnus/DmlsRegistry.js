@@ -9,7 +9,7 @@ import {isPrincipal} from "./constants.js";
 export const DEVICE_ROOT_TYPE = "m.room.device_root";
 /** 00FC user epoch, which commits the master key. */
 export const USER_EPOCH_TYPE = "m.room.user_epoch";
-/** Always needs the registry to apply; see `needsRegistry`. */
+/** Always has its plan recomputed; see `recomputesPlan`. */
 export const MERGE_EVENT_TYPE = "m.dmls.merge";
 const COMMIT_EVENT_TYPE = "m.dmls.commit";
 
@@ -457,7 +457,7 @@ export function buildRegistryJson({
  * @param {object} event
  * @returns {boolean}
  */
-export function needsRegistry(event) {
+export function recomputesPlan(event) {
     if (event?.type === MERGE_EVENT_TYPE) {
         return true;
     }
@@ -466,8 +466,8 @@ export function needsRegistry(event) {
 }
 
 /**
- * Fetch the tip bundle for a merge or plan-bearing commit and derive its
- * registry.
+ * Fetch the tip bundle for a received commit, external commit or merge and
+ * derive its registry.
  *
  * Returns the registry JSON string on success, or `{deferred: reason}` when the
  * bundle is unavailable, incomplete, or fails a rule. `DmlsService` turns the
@@ -505,15 +505,15 @@ export class DmlsRegistry {
     }
 
     /**
+     * A merge or plan-bearing commit is scoped to the branches it resolves;
+     * any other commit is scoped to the event itself.
      * @param {string} roomId
-     * @param {object} event a received event for which `needsRegistry` is true
-     * @returns {Promise<string|{deferred: string}|undefined>}
+     * @param {object} event a received commit, external commit or merge
+     * @returns {Promise<string|{deferred: string}>}
      */
     async getRegistryJson(roomId, event) {
-        if (!needsRegistry(event)) {
-            return undefined;
-        }
-        const requested = requestedBranchEventIds(event.content);
+        const requested = recomputesPlan(event) ?
+            requestedBranchEventIds(event.content) : [event.event_id];
         if (requested.length === 0) {
             return {deferred: "missing_requested"};
         }

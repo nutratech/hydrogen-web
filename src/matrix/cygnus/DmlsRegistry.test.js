@@ -335,13 +335,23 @@ export function tests() {
                 cygnusTipBundle: () => ({response: async () => { throw new Error("offline"); }}),
             }, getRevokedDeviceKeys});
             assert.deepEqual(await offline.getRegistryJson("!room", merge), {deferred: "tip_bundle_unavailable"});
-            // A commit needs a registry only when it carries a plan.
+            // Every commit needs a registry. Without a plan it is scoped to
+            // itself, otherwise to the branches it resolves.
+            const scopes = [];
+            const scoped = new DmlsRegistry({hsApi, getRevokedDeviceKeys: async (_roomId, requested) => {
+                scopes.push(requested);
+                return [];
+            }});
             const commit = {type: "m.dmls.commit", content: {resolves: [{event_id: "$branch1"}], plan: {
                 adds: [], removes: [], required_self_updates: [], orphaned_external_joiners: [],
             }}};
-            assert.equal(await registry.getRegistryJson("!room", commit), undefined);
+            commit.event_id = "$branch2";
+            assert.equal(typeof await scoped.getRegistryJson("!room", commit), "string");
             commit.content.plan.removes.push("member");
-            assert.equal(typeof await registry.getRegistryJson("!room", commit), "string");
+            assert.equal(typeof await scoped.getRegistryJson("!room", commit), "string");
+            const external = {type: "m.dmls.external_commit", event_id: "$branch2", content: {}};
+            assert.equal(typeof await scoped.getRegistryJson("!room", external), "string");
+            assert.deepEqual(scopes, [["$branch2"], ["$branch1"], ["$branch2"]]);
         },
 
         "derives a join registry from an explicit branch event": async assert => {

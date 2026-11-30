@@ -342,6 +342,10 @@ export class DmlsService {
             const record = await this._read(groupId);
             await this._loadLocked(groupId, record);
             const result = parseWasm(await fn(), "mutation");
+            if (!record && !wasm.dmlsHasGroup(groupId)) {
+                // e.g. a rejected join: there is no group to persist
+                return result;
+            }
             const plaintext = wasm.dmlsExportGroup(groupId);
             const seq = readBlobSeq(plaintext);
             if (record && seq === record.seq) {
@@ -560,8 +564,12 @@ export class DmlsService {
             throw new DmlsError("internal", "no to-device sender for the Welcome");
         }
         for (const recipient of out.recipients) {
-            const content = parseWasm(wasm.dmlsWelcomeContent(
+            // wasm returns `{eventType, content}`; only `content` is sent
+            const {eventType, content} = parseWasm(wasm.dmlsWelcomeContent(
                 groupId, eventId, out.commitId, recipient.keyPackageId, out.welcome), "welcome_content");
+            if (eventType !== DMLS_EVENT_TYPES.welcome || !content) {
+                throw new DmlsError("internal", "welcome_content shape");
+            }
             const toDevice = recipient.toDevice || {};
             const payload = {messages: {[toDevice.principal]: {[toDevice.deviceId]: content}}};
             await this._sendToDevice(DMLS_EVENT_TYPES.welcome, payload, makeTxnId(), log);

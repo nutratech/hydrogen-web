@@ -234,6 +234,34 @@ export function tests() {
             assert.deepEqual(result, {status: "deferred", reason: "registry_unavailable"});
         },
 
+        "returns a rejection that created no group": async assert => {
+            await loadWasm();
+            const storage = await createMockStorage();
+            const service = await makeService(storage, identity(ALICE, "A1", ALICE_SEED), captureSends());
+            const result = await service._mutateLocked(UNKNOWN_GROUP, KEY_ROOM,
+                () => '{"status":"rejected","reason":"uncertified:leaf"}');
+            assert.deepEqual(result, {status: "rejected", reason: "uncertified:leaf"});
+            assert.equal(await groupRecord(storage, UNKNOWN_GROUP), undefined);
+        },
+
+        "sends the Welcome content without the wasm envelope": async assert => {
+            await loadWasm();
+            const sends = captureSends();
+            const bob = await makeService(
+                await createMockStorage(), identity(BOB, "B1", BOB_SEED), captureSends());
+            const keyPackage = await bob.keyPackage(KEY_ROOM);
+            const alice = await makeService(
+                await createMockStorage(), identity(ALICE, "A1", ALICE_SEED), sends);
+            const commit = await alice.sendCommit(`${KEY_ROOM}-welcome`, JSON.stringify(
+                {op: "add", keyPackage: keyPackage.content.key_package}), undefined);
+            assert.equal(sends.toDevice.length, 1);
+            const sent = sends.toDevice[0].payload.messages[BOB].B1;
+            assert.equal(sent.group_id, commit.groupId);
+            assert.equal(sent.key_package_id, keyPackage.keyPackageId);
+            assert.equal(sent.commit_event_id, commit.eventId);
+            assert.equal(sent.eventType, undefined);
+        },
+
         "defers a welcome join until its branch registry is available": async assert => {
             await loadWasm();
             const storage = await createMockStorage();
