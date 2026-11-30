@@ -9,8 +9,9 @@ import {isPrincipal} from "./constants.js";
 export const DEVICE_ROOT_TYPE = "m.room.device_root";
 /** 00FC user epoch, which commits the master key. */
 export const USER_EPOCH_TYPE = "m.room.user_epoch";
-/** The only event whose apply path needs the registry. */
+/** Always needs the registry to apply; see `needsRegistry`. */
 export const MERGE_EVENT_TYPE = "m.dmls.merge";
+const COMMIT_EVENT_TYPE = "m.dmls.commit";
 
 const B64U_RE = /^[A-Za-z0-9_-]+$/;
 
@@ -334,6 +335,20 @@ export function buildRegistryJson({events, requested, revoked}) {
 }
 
 /**
+ * Whether applying `event` makes wasm recompute a merge plan: every merge, and
+ * a commit carrying a plan (a one-tip merge removing a revoked device).
+ * @param {object} event
+ * @returns {boolean}
+ */
+export function needsRegistry(event) {
+    if (event?.type === MERGE_EVENT_TYPE) {
+        return true;
+    }
+    return event?.type === COMMIT_EVENT_TYPE &&
+        Object.values(event.content?.plan ?? {}).some(list => Array.isArray(list) && list.length > 0);
+}
+
+/**
  * Fetch the tip bundle for a merge and derive its registry.
  *
  * Returns the registry JSON string on success, or `{deferred: reason}` when the
@@ -366,11 +381,11 @@ export class DmlsRegistry {
 
     /**
      * @param {string} roomId
-     * @param {object} event the received `m.dmls.merge`
+     * @param {object} event a received event for which `needsRegistry` is true
      * @returns {Promise<string|{deferred: string}|undefined>}
      */
     async getRegistryJson(roomId, event) {
-        if (event?.type !== MERGE_EVENT_TYPE) {
+        if (!needsRegistry(event)) {
             return undefined;
         }
         const requested = requestedBranchEventIds(event.content);

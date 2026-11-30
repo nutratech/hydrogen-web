@@ -215,6 +215,20 @@ export function tests() {
             });
         },
 
+        "defers a commit carrying a plan until a registry is available": async assert => {
+            await loadWasm();
+            const storage = await createMockStorage();
+            const service = await makeService(storage, identity(ALICE, "A1", ALICE_SEED), captureSends());
+            const result = await service.handleRoomEvent(ROUTE_ROOM, {
+                type: DMLS_EVENT_TYPES.commit,
+                sender: ALICE,
+                device_certificate: {device_id: "A1"},
+                prev_events: [],
+                content: {group_id: "not-used", plan: {removes: ["member"]}},
+            });
+            assert.deepEqual(result, {status: "deferred", reason: "registry_unavailable"});
+        },
+
         "stores key-package secrets encrypted and writes them before publishing": async assert => {
             await loadWasm();
             const storage = await createMockStorage();

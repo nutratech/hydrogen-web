@@ -287,8 +287,13 @@ export function tests() {
                 cygnusTipBundle: () => ({response: async () => { throw new Error("offline"); }}),
             }, getRevokedDeviceKeys});
             assert.deepEqual(await offline.getRegistryJson("!room", merge), {deferred: "tip_bundle_unavailable"});
-            // A commit never needs a registry.
-            assert.equal(await registry.getRegistryJson("!room", {type: "m.dmls.commit"}), undefined);
+            // A commit needs a registry only when it carries a plan.
+            const commit = {type: "m.dmls.commit", content: {resolves: [{event_id: "$branch1"}], plan: {
+                adds: [], removes: [], required_self_updates: [], orphaned_external_joiners: [],
+            }}};
+            assert.equal(await registry.getRegistryJson("!room", commit), undefined);
+            commit.content.plan.removes.push("member");
+            assert.equal(typeof await registry.getRegistryJson("!room", commit), "string");
         },
 
         "defers rather than assert revocations without a real source": async assert => {

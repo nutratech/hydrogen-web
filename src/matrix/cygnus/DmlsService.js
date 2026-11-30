@@ -5,6 +5,7 @@ Please see LICENSE files in the repository root for full details.
 
 import * as wasm from "./wasm/cygnus_wasm.js";
 import {makeTxnId} from "../common.js";
+import {needsRegistry} from "./DmlsRegistry.js";
 
 /** The create-content member that selects DMLS for a Cygnus room. */
 export const DMLS_CREATE_KEY = "tk.nutra.cygnus.dmls";
@@ -606,24 +607,15 @@ export class DmlsService {
         switch (event.type) {
             case DMLS_EVENT_TYPES.commit:
             case DMLS_EVENT_TYPES.externalCommit: {
-                const commitCtxJson = JSON.stringify(await this._contextForEvent(roomId, event));
-                return this.applyCommit(
-                    roomId, event.type, commitCtxJson, content, undefined);
+                const ctxJson = JSON.stringify(await this._contextForEvent(roomId, event));
+                if (needsRegistry(event)) {
+                    return this._applyWithRegistry(roomId, event, ctxJson, content);
+                }
+                return this.applyCommit(roomId, event.type, ctxJson, content, undefined);
             }
             case DMLS_EVENT_TYPES.merge: {
                 const ctxJson = JSON.stringify(await this._contextForEvent(roomId, event));
-                const registryJson = await this._getRegistryJson?.(roomId, event);
-                if (!registryJson) {
-                    return {status: "deferred", reason: "registry_unavailable"};
-                }
-                if (typeof registryJson === "object") {
-                    // The provider deferred and says why (see DmlsRegistry).
-                    return {
-                        status: "deferred", reason: "registry_unavailable",
-                        detail: registryJson.deferred,
-                    };
-                }
-                return this.applyCommit(roomId, event.type, ctxJson, content, registryJson);
+                return this._applyWithRegistry(roomId, event, ctxJson, content);
             }
             case DMLS_EVENT_TYPES.reboot: {
                 const ctxJson = JSON.stringify(await this._contextForEvent(roomId, event));
@@ -632,6 +624,22 @@ export class DmlsService {
             default:
                 return {status: "ignored", reason: event.type};
         }
+    }
+
+    /** Apply with a fresh registry, or defer without touching state. */
+    async _applyWithRegistry(roomId, event, ctxJson, content) {
+        const registryJson = await this._getRegistryJson?.(roomId, event);
+        if (!registryJson) {
+            return {status: "deferred", reason: "registry_unavailable"};
+        }
+        if (typeof registryJson === "object") {
+            // The provider deferred and says why (see DmlsRegistry).
+            return {
+                status: "deferred", reason: "registry_unavailable",
+                detail: registryJson.deferred,
+            };
+        }
+        return this.applyCommit(roomId, event.type, ctxJson, content, registryJson);
     }
 
     /** Apply a received `m.dmls.commit`, `m.dmls.merge`, or external Commit. */
