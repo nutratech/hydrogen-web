@@ -212,6 +212,18 @@ export function dmlsJoinWelcome(identity_json: string, device_seed_b64: string, 
 export function dmlsKeyPackage(identity_json: string, device_seed_b64: string): string;
 
 /**
+ * List the `principal:device_id` members of one held branch.
+ *
+ * Returns `{status:"ok", members}` or `{status:"deferred", reason:
+ * "missing_base_state"}` when the branch is not held. A registry builder uses
+ * this to include the members of the branches a Commit or merge resolves.
+ *
+ * # Errors
+ * Throws for a malformed group id or commit id, or an MLS failure.
+ */
+export function dmlsMembers(group_id: string, commit_id: string): string;
+
+/**
  * Plan and build an `m.dmls.merge` Commit.
  *
  * Inputs are as `dmlsPlanMerge`. The Commit resolves every requested state and
@@ -426,6 +438,7 @@ export interface InitOutput {
     readonly dmlsImportGroup: (a: number, b: number) => [number, number, number, number];
     readonly dmlsJoinWelcome: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
     readonly dmlsKeyPackage: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly dmlsMembers: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly dmlsMerge: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
     readonly dmlsPlanMerge: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly dmlsReboot: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];

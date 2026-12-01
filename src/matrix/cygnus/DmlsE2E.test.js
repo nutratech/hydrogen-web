@@ -113,7 +113,9 @@ async function setup(assert) {
         // visible up to that point.
         const identityTypes = new Set(["m.room.user_epoch", "m.room.device_root", "m.room.member"]);
         let bundleLimit = -1;
+        let requestedIds = new Set();
         const limitTo = ids => {
+            requestedIds = new Set(ids);
             const indexes = ids
                 .map(id => events.findIndex(event => event.event_id === id))
                 .filter(index => index >= 0);
@@ -125,9 +127,10 @@ async function setup(assert) {
         const hsApi = {cygnusTipBundle: () => ({response: async () => {
             const visible = visibleEvents();
             const identityEvents = visible.filter(event => identityTypes.has(event.type));
+            const requested = visible.filter(event => requestedIds.has(event.event_id));
             return {
                 events: fullBundle ? visible :
-                    [...new Set([...own, ...identityEvents,
+                    [...new Set([...own, ...identityEvents, ...requested,
                         ...visible.filter(e => e.type === DMLS_EVENT_TYPES.commit).slice(-1)])],
             };
         }})};
@@ -156,7 +159,11 @@ async function setup(assert) {
                 return registry.getRegistryJsonForBranches(roomId, ids);
             },
         });
-        return {user, service: makeService()};
+        const registryForBranches = async ids => {
+            limitTo(ids);
+            return registry.getRegistryJsonForBranches(ROOM, ids);
+        };
+        return {user, service: makeService(), registryForBranches};
     }
 
     return {events, toDevice, client};
@@ -266,6 +273,90 @@ async function carolJoinsAfterBob(assert, {fullBundle}) {
     }
 }
 
+/**
+ * Alice removes Carol on one branch while Bob commits on another, then merges.
+ * The merged tree no longer holds Carol, but merge planning still needs her
+ * certificates to recognise and remove the leaf from Bob's branch.
+ */
+async function mergeRemovesCarolsLastDevice(assert, {fullBundle}) {
+    const room = await setup(assert);
+    const alice = await room.client(USERS.alice, {fullBundle});
+    const bob = await room.client(USERS.bob, {fullBundle});
+    const carol = await room.client(USERS.carol, {fullBundle});
+
+    const bobPackage = await bob.service.publishKeyPackage(ROOM);
+    const addBob = await alice.service.sendCommit(
+        ROOM, JSON.stringify({op: "add", keyPackage: bobPackage.content.key_package}), undefined);
+    takeTurn(addBob.groupId);
+    const bobJoined = await bob.service.handleToDevice({
+        type: DMLS_EVENT_TYPES.welcome, content: latestWelcome(room),
+    });
+    assert.equal(bobJoined.status, "applied", `bob join: ${JSON.stringify(bobJoined)}`);
+
+    takeTurn(addBob.groupId);
+    const carolPackage = await carol.service.publishKeyPackage(ROOM);
+    const addCarol = await alice.service.sendCommit(
+        ROOM, JSON.stringify({op: "add", keyPackage: carolPackage.content.key_package}),
+        JSON.stringify({mls_epoch: addBob.epoch, commit_id: addBob.commitId, event_id: addBob.eventId}));
+    takeTurn(addCarol.groupId);
+    const bobAppliesCarol = await bob.service.handleRoomEvent(
+        ROOM, room.events.find(event => event.event_id === addCarol.eventId));
+    assert.equal(bobAppliesCarol.status, "applied",
+        `bob applies Carol's add: ${JSON.stringify(bobAppliesCarol)}`);
+    takeTurn(addCarol.groupId);
+    const carolJoined = await carol.service.handleToDevice({
+        type: DMLS_EVENT_TYPES.welcome, content: latestWelcome(room),
+    });
+    assert.equal(carolJoined.status, "applied", `carol join: ${JSON.stringify(carolJoined)}`);
+
+    const base = JSON.stringify({
+        mls_epoch: addCarol.epoch, commit_id: addCarol.commitId, event_id: addCarol.eventId,
+    });
+    // Branch A: Alice removes Carol's only device.
+    takeTurn(addCarol.groupId);
+    const removal = await alice.service.sendCommit(ROOM, JSON.stringify({
+        op: "remove", member: `${USERS.carol.principal}:${USERS.carol.deviceId}`,
+    }), base);
+
+    // Branch B: Bob updates from the same base, so his branch still holds Carol.
+    takeTurn(addCarol.groupId);
+    const update = await bob.service.sendCommit(ROOM, '{"op":"self_update"}', base);
+
+    // Each side now holds both extremities, without either being merged yet.
+    takeTurn(removal.groupId);
+    const bobAppliesRemoval = await bob.service.handleRoomEvent(
+        ROOM, room.events.find(event => event.event_id === removal.eventId));
+    assert.equal(bobAppliesRemoval.status, "applied",
+        `bob applies Carol's removal: ${JSON.stringify(bobAppliesRemoval)}`);
+    takeTurn(removal.groupId);
+    const aliceAppliesUpdate = await alice.service.handleRoomEvent(
+        ROOM, room.events.find(event => event.event_id === update.eventId));
+    assert.equal(aliceAppliesUpdate.status, "applied",
+        `alice applies Bob's update: ${JSON.stringify(aliceAppliesUpdate)}`);
+
+    const registryJson = await alice.registryForBranches([removal.eventId, update.eventId]);
+    assert.equal(typeof registryJson, "string", JSON.stringify(registryJson));
+    takeTurn(removal.groupId);
+    const merged = await alice.service.sendMerge(ROOM, JSON.stringify([
+        {commit_id: removal.commitId, event_id: removal.eventId},
+        {commit_id: update.commitId, event_id: update.eventId},
+    ]), registryJson, undefined);
+    assert.equal(merged.status, "merged", JSON.stringify(merged));
+
+    takeTurn(merged.groupId);
+    const applied = await bob.service.handleRoomEvent(
+        ROOM, room.events.find(event => event.event_id === merged.eventId));
+    assert.equal(applied.status, "applied", `bob applies the merge: ${JSON.stringify(applied)}`);
+
+    takeTurn(merged.groupId);
+    const info = await bob.service._readLocked(merged.groupId, () =>
+        wasm.dmlsMembers(merged.groupId, merged.commitId));
+    assert.equal(info.status, "ok");
+    assert.equal(info.members.some(member => member.startsWith(USERS.carol.principal)), false,
+        `Carol still a member: ${JSON.stringify(info.members)}`);
+    takeTurn(merged.groupId);
+}
+
 export function tests() {
     return {
         "e2e: Bob joins and applies the next commit (whole room in bundle)": assert =>
@@ -276,5 +367,9 @@ export function tests() {
             carolJoinsAfterBob(assert, {fullBundle: true}),
         "e2e: Carol joins after Bob and he applies it (spec tip bundle)": assert =>
             carolJoinsAfterBob(assert, {fullBundle: false}),
+        "e2e: a merge removes Carol's last device (whole room in bundle)": assert =>
+            mergeRemovesCarolsLastDevice(assert, {fullBundle: true}),
+        "e2e: a merge removes Carol's last device (spec tip bundle)": assert =>
+            mergeRemovesCarolsLastDevice(assert, {fullBundle: false}),
     };
 }

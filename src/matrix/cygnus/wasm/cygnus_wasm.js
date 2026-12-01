@@ -711,6 +711,49 @@ export function dmlsKeyPackage(identity_json, device_seed_b64) {
 }
 
 /**
+ * List the `principal:device_id` members of one held branch.
+ *
+ * Returns `{status:"ok", members}` or `{status:"deferred", reason:
+ * "missing_base_state"}` when the branch is not held. A registry builder uses
+ * this to include the members of the branches a Commit or merge resolves.
+ *
+ * # Errors
+ * Throws for a malformed group id or commit id, or an MLS failure.
+ * @param {string} group_id
+ * @param {string} commit_id
+ * @returns {string}
+ */
+export function dmlsMembers(group_id, commit_id) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(group_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(commit_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.dmlsMembers(ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
  * Plan and build an `m.dmls.merge` Commit.
  *
  * Inputs are as `dmlsPlanMerge`. The Commit resolves every requested state and

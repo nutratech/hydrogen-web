@@ -728,7 +728,7 @@ export class DmlsService {
 
     /** Apply with a fresh registry, or defer without touching state. */
     async _applyWithRegistry(roomId, event, ctxJson, content) {
-        const principals = await this._principalsFor(content);
+        const principals = await this._principalsFor(roomId, content);
         const registryJson = await this._getRegistryJson?.(roomId, event, principals);
         if (!registryJson) {
             return {status: "deferred", reason: "registry_unavailable"};
@@ -745,13 +745,15 @@ export class DmlsService {
 
     /**
      * Principals the registry must cover for `content`: the resulting MLS tree
-     * in its `group_info`. Returns `undefined` when that tree is unavailable
-     * (a Welcome join, or a malformed `group_info`), so the caller keeps the
+     * in its `group_info`, every member of the branches it resolves (which
+     * includes a member the commit removes), and the commit's plan. Returns
+     * `undefined` when that state is unavailable (a Welcome join, a malformed
+     * `group_info`, or a branch that is not held), so the caller keeps the
      * whole bundle. It never returns a partial set: a scope missing an existing
      * member makes wasm reject the commit as `UncertifiedDevice` instead of
      * deferring.
      */
-    _principalsFor(content) {
+    async _principalsFor(roomId, content) {
         if (typeof content?.group_info !== "string") {
             return undefined;
         }
@@ -763,10 +765,70 @@ export class DmlsService {
             return undefined;
         }
         const principals = new Set();
-        for (const member of out.members ?? []) {
+        const add = member => {
             const principal = typeof member === "string" ? member.split(":")[0] : undefined;
             if (principal) {
                 principals.add(principal);
+            }
+        };
+        for (const member of out.members ?? []) {
+            add(member);
+        }
+        for (const key of [
+            "adds", "removes", "required_self_updates", "orphaned_external_joiners",
+        ]) {
+            for (const member of content.plan?.[key] ?? []) {
+                add(member);
+            }
+        }
+        if (typeof content.joiner?.principal === "string") {
+            principals.add(content.joiner.principal);
+        }
+        // A merge resolves branches whose members may not all survive into the
+        // resulting tree (a removal), and merge planning still needs their
+        // certificates. The base of a plain Commit covers a removed member the
+        // same way. An external Commit's target is a subset of its resulting
+        // tree, so it needs no extra lookup.
+        const refs = [];
+        const ref = value => {
+            if (typeof value?.commit_id === "string") {
+                refs.push(value.commit_id);
+            }
+        };
+        ref(content.base);
+        for (const item of content.resolves ?? []) {
+            ref(item);
+        }
+        if (refs.length > 0) {
+            const groupId = content.group_id;
+            if (typeof groupId !== "string") {
+                return undefined;
+            }
+            const record = await this._read(groupId);
+            if (!record) {
+                return undefined;
+            }
+            let complete = true;
+            try {
+                await this._withLock(groupId, async () => {
+                    await this._loadLocked(groupId, record);
+                    for (const commitId of refs) {
+                        const branch = parseWasm(
+                            wasm.dmlsMembers(groupId, commitId), "members");
+                        if (branch.status !== "ok" || !Array.isArray(branch.members)) {
+                            complete = false;
+                            return;
+                        }
+                        for (const member of branch.members) {
+                            add(member);
+                        }
+                    }
+                });
+            } catch (_) {
+                return undefined;
+            }
+            if (!complete) {
+                return undefined;
             }
         }
         return principals.size > 0 ? principals : undefined;

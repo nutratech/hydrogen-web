@@ -283,9 +283,10 @@ export function buildRegistryJson({
     // verified on its own. v1 trusts delivery for causal scoping and
     // completeness; nothing here detects a withheld newer root.
     const identityEvents = events;
-    // `principals` optionally restricts the registry to the group's resulting
-    // tree (00FC §10.1, Rule 7). Without it, an unrelated room principal's
-    // incomplete identity events could defer every build.
+    // `principals` optionally restricts the registry to the group's branches
+    // and resulting tree (00FC §10.1, Rule 7), including members a merge
+    // removes. Without it, an unrelated room principal's incomplete identity
+    // events could defer every build.
     const inScope = principal => !principals || principals.has(principal);
     if (crypto) {
         // The registry is only as trustworthy as the event IDs and signatures
