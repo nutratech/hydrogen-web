@@ -21,6 +21,14 @@ export type Config = {
      */
     bugReportEndpointUrl?: string;
     /**
+     * Trusted Cygnus custodian principals (`~...`), keyed by server name.
+     * A Cygnus identity is only created when the account's server has a pin
+     * here, and the minted genesis link must name that custodian.
+     * eg: {"chat.example.org": "~1Are..."}
+     * OPTIONAL
+     */
+    cygnusCustodians?: Record<string, string>;
+    /**
      * Paths to theme-manifests
      * eg: ["assets/theme-element.json", "assets/theme-awesome.json"]
      * REQUIRED
