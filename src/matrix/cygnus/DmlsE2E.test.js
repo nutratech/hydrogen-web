@@ -274,11 +274,12 @@ async function carolJoinsAfterBob(assert, {fullBundle}) {
 }
 
 /**
- * Alice removes Carol on one branch while Bob commits on another, then merges.
- * The merged tree no longer holds Carol, but merge planning still needs her
- * certificates to recognise and remove the leaf from Bob's branch.
+ * Alice removes Carol and also merges two branches. The merged tree no longer
+ * holds Carol, but merge planning still needs her certificates: either to
+ * remove her leaf from Bob's branch, or, when she was removed before the fork
+ * (`removeBeforeFork`), because both branches still record the removal.
  */
-async function mergeRemovesCarolsLastDevice(assert, {fullBundle}) {
+async function mergeAfterRemovingCarol(assert, {fullBundle, removeBeforeFork = false}) {
     const room = await setup(assert);
     const alice = await room.client(USERS.alice, {fullBundle});
     const bob = await room.client(USERS.bob, {fullBundle});
@@ -318,27 +319,37 @@ async function mergeRemovesCarolsLastDevice(assert, {fullBundle}) {
         op: "remove", member: `${USERS.carol.principal}:${USERS.carol.deviceId}`,
     }), base);
 
-    // Branch B: Bob updates from the same base, so his branch still holds Carol.
+    const applyAs = async (client, commit, label) => {
+        takeTurn(addCarol.groupId);
+        const result = await client.service.handleRoomEvent(
+            ROOM, room.events.find(event => event.event_id === commit.eventId));
+        assert.equal(result.status, "applied", `${label}: ${JSON.stringify(result)}`);
+    };
+
+    // Branch B: Bob updates, either from the same base (so his branch still
+    // holds Carol) or after applying her removal.
+    let left = removal;
+    let forkBase = base;
+    if (removeBeforeFork) {
+        await applyAs(bob, removal, "bob applies Carol's removal");
+        forkBase = JSON.stringify({
+            mls_epoch: removal.epoch, commit_id: removal.commitId, event_id: removal.eventId,
+        });
+        takeTurn(addCarol.groupId);
+        left = await alice.service.sendCommit(ROOM, '{"op":"self_update"}', forkBase);
+    }
     takeTurn(addCarol.groupId);
-    const update = await bob.service.sendCommit(ROOM, '{"op":"self_update"}', base);
+    const update = await bob.service.sendCommit(ROOM, '{"op":"self_update"}', forkBase);
 
     // Each side now holds both extremities, without either being merged yet.
-    takeTurn(removal.groupId);
-    const bobAppliesRemoval = await bob.service.handleRoomEvent(
-        ROOM, room.events.find(event => event.event_id === removal.eventId));
-    assert.equal(bobAppliesRemoval.status, "applied",
-        `bob applies Carol's removal: ${JSON.stringify(bobAppliesRemoval)}`);
-    takeTurn(removal.groupId);
-    const aliceAppliesUpdate = await alice.service.handleRoomEvent(
-        ROOM, room.events.find(event => event.event_id === update.eventId));
-    assert.equal(aliceAppliesUpdate.status, "applied",
-        `alice applies Bob's update: ${JSON.stringify(aliceAppliesUpdate)}`);
+    await applyAs(bob, left, "bob applies Alice's branch");
+    await applyAs(alice, update, "alice applies Bob's update");
 
-    const registryJson = await alice.registryForBranches([removal.eventId, update.eventId]);
+    const registryJson = await alice.registryForBranches([left.eventId, update.eventId]);
     assert.equal(typeof registryJson, "string", JSON.stringify(registryJson));
     takeTurn(removal.groupId);
     const merged = await alice.service.sendMerge(ROOM, JSON.stringify([
-        {commit_id: removal.commitId, event_id: removal.eventId},
+        {commit_id: left.commitId, event_id: left.eventId},
         {commit_id: update.commitId, event_id: update.eventId},
     ]), registryJson, undefined);
     assert.equal(merged.status, "merged", JSON.stringify(merged));
@@ -368,8 +379,12 @@ export function tests() {
         "e2e: Carol joins after Bob and he applies it (spec tip bundle)": assert =>
             carolJoinsAfterBob(assert, {fullBundle: false}),
         "e2e: a merge removes Carol's last device (whole room in bundle)": assert =>
-            mergeRemovesCarolsLastDevice(assert, {fullBundle: true}),
+            mergeAfterRemovingCarol(assert, {fullBundle: true}),
         "e2e: a merge removes Carol's last device (spec tip bundle)": assert =>
-            mergeRemovesCarolsLastDevice(assert, {fullBundle: false}),
+            mergeAfterRemovingCarol(assert, {fullBundle: false}),
+        "e2e: a merge after Carol's removal applies (whole room in bundle)": assert =>
+            mergeAfterRemovingCarol(assert, {fullBundle: true, removeBeforeFork: true}),
+        "e2e: a merge after Carol's removal applies (spec tip bundle)": assert =>
+            mergeAfterRemovingCarol(assert, {fullBundle: false, removeBeforeFork: true}),
     };
 }

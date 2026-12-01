@@ -5,6 +5,7 @@ Please see LICENSE files in the repository root for full details.
 
 import * as wasm from "./wasm/cygnus_wasm.js";
 import {makeTxnId} from "../common.js";
+import {recomputesPlan} from "./DmlsRegistry.js";
 
 /** The create-content member that selects DMLS for a Cygnus room. */
 export const DMLS_CREATE_KEY = "tk.nutra.cygnus.dmls";
@@ -728,7 +729,11 @@ export class DmlsService {
 
     /** Apply with a fresh registry, or defer without touching state. */
     async _applyWithRegistry(roomId, event, ctxJson, content) {
-        const principals = await this._principalsFor(roomId, content);
+        // A merge plan also resolves every removal recorded on its branches,
+        // including ones made long before the fork. `dmlsMembers` lists only
+        // current members, so a plan gets the whole bundle.
+        const principals = recomputesPlan(event) ?
+            undefined : await this._principalsFor(roomId, content);
         const registryJson = await this._getRegistryJson?.(roomId, event, principals);
         if (!registryJson) {
             return {status: "deferred", reason: "registry_unavailable"};
@@ -745,8 +750,9 @@ export class DmlsService {
 
     /**
      * Principals the registry must cover for `content`: the resulting MLS tree
-     * in its `group_info`, every member of the branches it resolves (which
-     * includes a member the commit removes), and the commit's plan. Returns
+     * in its `group_info`, every current member of its base and resolved
+     * branches, and the commit's plan. This does not cover removals recorded
+     * on a branch, so it must not scope a plan (see `_applyWithRegistry`). Returns
      * `undefined` when that state is unavailable (a Welcome join, a malformed
      * `group_info`, or a branch that is not held), so the caller keeps the
      * whole bundle. It never returns a partial set: a scope missing an existing
