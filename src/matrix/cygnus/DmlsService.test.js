@@ -234,6 +234,19 @@ export function tests() {
             assert.deepEqual(result, {status: "deferred", reason: "registry_unavailable"});
         },
 
+        "registry scope is the resulting tree, never a partial set": async assert => {
+            await loadWasm();
+            const storage = await createMockStorage();
+            const service = await makeService(storage, identity(ALICE, "A1", ALICE_SEED), captureSends());
+            // A Welcome carries no GroupInfo: keep the whole bundle.
+            assert.equal(service._principalsFor({welcome: "x"}), undefined);
+            // A malformed GroupInfo must not degrade to the plan's additions.
+            assert.equal(service._principalsFor({
+                group_info: "not-base64",
+                plan: {adds: [`${BOB}:B1`]},
+            }), undefined);
+        },
+
         "returns a rejection that created no group": async assert => {
             await loadWasm();
             const storage = await createMockStorage();

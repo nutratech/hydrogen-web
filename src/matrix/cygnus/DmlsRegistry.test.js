@@ -385,6 +385,43 @@ export function tests() {
             assert.deepEqual(buildRegistryJson(input), {reason: "bad_user_epoch"});
         },
 
+        "ignores a relayed epoch's unauthenticated restatement": assert => {
+            const input = verifiedHousehold();
+            const epoch2 = input.events.find(event => event.event_id === "$epoch2");
+            epoch2.sender = P1;
+            epoch2.content.master_key = MASTER1;
+            const result = buildRegistryJson(input);
+            assert.equal(typeof result.registryJson, "string", result.reason);
+            // A self-sent epoch cannot restate a different master key.
+            epoch2.sender = P2;
+            assert.deepEqual(buildRegistryJson(input), {reason: "bad_user_epoch"});
+        },
+
+        "ignores a malformed relayed epoch but rejects a malformed self-sent one": assert => {
+            const relayed = verifiedHousehold();
+            const bad = epoch(P2, MASTER2, 7, "$epoch2b", ["$epoch2"]);
+            bad.sender = P1;
+            bad.content.links = [];
+            relayed.events.push(bad);
+            const result = buildRegistryJson(relayed);
+            assert.equal(typeof result.registryJson, "string", result.reason);
+
+            const own = verifiedHousehold();
+            const broken = epoch(P2, MASTER2, 7, "$epoch2b", ["$epoch2"]);
+            broken.content.links = [];
+            own.events.push(broken);
+            assert.deepEqual(buildRegistryJson(own), {reason: "bad_user_epoch"});
+        },
+
+        "defers when a scoped principal has no identity state": assert => {
+            const missing = {...household(), principals: new Set([P1, P2, P3])};
+            assert.deepEqual(buildRegistryJson(missing), {reason: "missing_master_key"});
+            // A master key without a device root is still incomplete.
+            const rootless = household({extra: [epoch(P3, MASTER2, 7, "$epoch3")]});
+            rootless.principals = new Set([P1, P2, P3]);
+            assert.deepEqual(buildRegistryJson(rootless), {reason: "missing_device_root"});
+        },
+
         "rejects a relayed device root even when its master signature verifies": assert => {
             const input = verifiedHousehold();
             const relayed = input.events.find(event => event.event_id === "$root2");
@@ -448,6 +485,25 @@ export function tests() {
             const parsed = JSON.parse(result.registryJson);
             assert.equal(parsed.revoked.includes(DEVICE2), true);
             assert.equal(parsed.roots.some(entry => entry.principal === P2), true);
+        },
+
+        "does not require revoking certificates under superseded roots": assert => {
+            const burn = {
+                event_id: "$burn2", type: "m.room.user_epoch", state_key: P2, sender: P1,
+                auth_events: ["$epoch2"], content: {status: "burned"},
+            };
+            const stale = member(P2, "$member2old",
+                certificate("D2old", b64u(fill(0x63)), SELF1), ["$epoch2", "$root2"]);
+            const result = buildRegistryJson({
+                ...household({extra: [burn, stale]}),
+                revoked: [DEVICE2],
+            });
+            assert.equal(typeof result.registryJson, "string", result.reason);
+            // The active device is still required.
+            assert.deepEqual(buildRegistryJson({
+                ...household({extra: [burn, stale]}),
+                revoked: [],
+            }), {reason: "principal_burned"});
         },
 
         "reads the resolved branch event ids, skipping the genesis reference": assert => {

@@ -108,35 +108,54 @@ function verifyEvent(crypto, event) {
  */
 function verifyUserEpochs(crypto, principal, epochEvents) {
     const byHeight = new Map();
-    let latestHeight = -1;
     for (const event of epochEvents) {
+        // A relayed event's restatement is unauthenticated, so one malformed
+        // relay must not poison a principal whose own chain is valid. Only a
+        // self-sent epoch's defects are fatal; a relay's structurally broken
+        // slice is ignored. Genuine links still merge, and a differing link at
+        // a known height freezes as `master_conflict` because a relay cannot
+        // forge a signature.
+        const selfSent = event.sender === principal;
         const links = event.content?.links;
         const height = event.content?.height;
-        if (!Array.isArray(links) || links.length === 0 || !isUint(height)) {
-            return {reason: "bad_user_epoch"};
-        }
+        const slice = [];
         let sliceHeight = -1;
-        for (const link of links) {
+        let sliceMaster;
+        let malformed = !Array.isArray(links) || links.length === 0 || !isUint(height);
+        for (const link of malformed ? [] : links) {
             if (typeof link !== "string") {
-                return {reason: "bad_user_epoch"};
+                malformed = true;
+                break;
             }
             const parsed = parseLink(crypto, link);
             if (!parsed || !isUint(Number(parsed.height))) {
+                malformed = true;
+                break;
+            }
+            slice.push({link, parsed});
+            if (Number(parsed.height) >= sliceHeight) {
+                sliceHeight = Number(parsed.height);
+                sliceMaster = parsed.master_key;
+            }
+        }
+        if (malformed) {
+            if (selfSent) {
                 return {reason: "bad_user_epoch"};
             }
+            continue;
+        }
+        // A self-sent epoch must restate its own slice tip exactly. A relay
+        // that restates something else contributes its verified links only.
+        if (selfSent && (sliceHeight !== height || sliceMaster !== event.content.master_key)) {
+            return {reason: "bad_user_epoch"};
+        }
+        for (const {link, parsed} of slice) {
             const known = byHeight.get(parsed.height);
             if (known && known.link !== link) {
                 return {reason: "master_conflict"};
             }
             byHeight.set(parsed.height, {link, parsed});
-            sliceHeight = Math.max(sliceHeight, Number(parsed.height));
         }
-        // Every event restates the tip of its own slice exactly; a relayed
-        // epoch cannot raise or lower the authenticated height.
-        if (sliceHeight !== height) {
-            return {reason: "bad_user_epoch"};
-        }
-        latestHeight = Math.max(latestHeight, height);
     }
     const chain = [...byHeight.entries()]
         .sort(([left], [right]) => Number(left) - Number(right))
@@ -146,17 +165,11 @@ function verifyUserEpochs(crypto, principal, epochEvents) {
         return {reason: "bad_user_chain"};
     }
     const master = chain[0]?.parsed.master_key;
-    if (!isB64u32(master) || chain.some(entry => entry.parsed.master_key !== master) ||
-        epochEvents.some(event => event.content.master_key !== master)) {
+    if (!isB64u32(master) || chain.some(entry => entry.parsed.master_key !== master)) {
         return {reason: "bad_user_chain"};
     }
-    // The assembled chain's tip and the restated content heights must agree;
-    // only the links are authenticated.
-    const tipHeight = Number(chain[chain.length - 1].parsed.height);
-    if (tipHeight !== latestHeight) {
-        return {reason: "bad_user_chain"};
-    }
-    return {height: tipHeight, master};
+    // Only the links are authenticated; the tip is the highest verified link.
+    return {height: Number(chain[chain.length - 1].parsed.height), master};
 }
 
 /**
@@ -337,38 +350,14 @@ export function buildRegistryJson({
 
     // A burned principal must never resolve from its earlier active state.
     // The builder cannot verify the equivocation proof, so it accepts a burn
-    // only when the caller has already listed every visible device of that
-    // principal as revoked. That keeps caller-driven removal possible: the
-    // historical epoch and roots are then used only to identify now-revoked
-    // devices so a plan can remove them. Any other burn defers.
+    // only when the caller has already revoked every device certified under
+    // that principal's active root. Those are the only devices that can still
+    // be active; certificates under superseded roots are already inactive and
+    // need not be revoked. A burn with no resolvable active root defers.
     const burned = identityEvents.filter(
         event => event.type === USER_EPOCH_TYPE && event.content?.status === "burned" &&
             inScope(event.state_key));
     const burnedPrincipals = new Set(burned.map(event => event.state_key));
-    if (burnedPrincipals.size > 0) {
-        const devicesByPrincipal = new Map();
-        for (const event of identityEvents) {
-            const certificate = event.device_certificate;
-            if (!burnedPrincipals.has(event.sender) || !isObject(certificate) ||
-                typeof certificate.device_id !== "string" ||
-                !isB64u32(certificate.device_key)) {
-                continue;
-            }
-            const devices = devicesByPrincipal.get(event.sender) ?? [];
-            devices.push({deviceId: certificate.device_id, key: certificate.device_key});
-            devicesByPrincipal.set(event.sender, devices);
-        }
-        for (const principal of burnedPrincipals) {
-            const devices = devicesByPrincipal.get(principal) ?? [];
-            const covered = devices.length > 0 && devices.every(({deviceId, key}) =>
-                revoked.includes(key) ||
-                revokedDevices.some(device =>
-                    device.principal === principal && device.deviceId === deviceId));
-            if (!covered) {
-                return defer("principal_burned");
-            }
-        }
-    }
 
     // `m.room.device_root`: the complete chain per principal, ascending by
     // (userEpochHeight, generation). The native parser requires exactly that
@@ -519,10 +508,59 @@ export function buildRegistryJson({
         return left < right ? -1 : left > right ? 1 : 0;
     });
 
+    if (burnedPrincipals.size > 0) {
+        // The active root is the highest one in the resolved chain; a device
+        // is active only when certified by one of that root's self-signing
+        // keys (compare `DeviceRootRegistry::member_key_is_active`).
+        const activeKeys = new Map();
+        for (const entry of roots) {
+            const current = activeKeys.get(entry.principal);
+            if (!current || entry.userEpochHeight > current.height) {
+                activeKeys.set(entry.principal, {
+                    height: entry.userEpochHeight,
+                    keys: new Set([entry.selfSigningKey]),
+                });
+            } else if (entry.userEpochHeight === current.height) {
+                current.keys.add(entry.selfSigningKey);
+            }
+        }
+        for (const principal of burnedPrincipals) {
+            const active = activeKeys.get(principal);
+            if (!active) {
+                return defer("principal_burned");
+            }
+            const covered = certificates
+                .filter(entry => entry.principal === principal &&
+                    active.keys.has(entry.certificate.self_signing_key))
+                .every(entry => revoked.includes(entry.certificate.device_key) ||
+                    revokedDevices.some(device => device.principal === principal &&
+                        device.deviceId === entry.certificate.device_id));
+            if (!covered) {
+                return defer("principal_burned");
+            }
+        }
+    }
+
     // A root with no certified device in ancestry cannot be resolved by wasm.
     for (const [principal] of rootsByPrincipal) {
         if (!certificates.some(entry => entry.principal === principal)) {
             return defer("root_without_certificate");
+        }
+    }
+
+    // Every principal in the resulting tree must be covered. Leaving one out
+    // makes wasm reject the commit permanently (`UncertifiedDevice`), so an
+    // incomplete bundle defers instead.
+    if (principals) {
+        for (const principal of principals) {
+            if (!masterByPrincipal.has(principal)) {
+                return defer(burnedPrincipals.has(principal)
+                    ? "principal_burned" : "missing_master_key");
+            }
+            if (!rootsByPrincipal.has(principal)) {
+                return defer(burnedPrincipals.has(principal)
+                    ? "principal_burned" : "missing_device_root");
+            }
         }
     }
 
